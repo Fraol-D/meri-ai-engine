@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from app.llm.client import GeminiChatClient
+from app.llm.client import DEFAULT_TOTAL_BUDGET_SECONDS, GeminiChatClient
 from app.llm.provider import DEFAULT_GEMINI_MODEL
 
 TRANSCRIPTION_INSTRUCTION = (
@@ -41,6 +41,8 @@ class GeminiTranscriber:
         timeout_seconds: float = 30.0,
         fallback_model: str | None = None,
         client: AudioClient | None = None,
+        *,
+        total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
     ) -> None:
         if not api_key.strip():
             raise ValueError("GEMINI_VOICE_API_KEY is not set.")
@@ -49,6 +51,7 @@ class GeminiTranscriber:
             model=model,
             timeout_seconds=timeout_seconds,
             fallback_model=fallback_model,
+            total_budget_seconds=total_budget_seconds,
         )
 
     def transcribe(self, audio_bytes: bytes, mime_type: str) -> str:

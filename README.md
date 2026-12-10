@@ -73,10 +73,11 @@ copy .env.example .env
 | --- | --- | --- | --- |
 | `GEMINI_API_KEY` | No | empty | Gemini API key, used only on the server. Recognized English patterns work without it. |
 | `GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Model id for unrecognized phrasing. This default supports structured JSON on the free tier. |
-| `GEMINI_FALLBACK_MODEL` | No | empty | Optional fallback model id tried once if the primary model exhausts retries on transient errors. |
+| `GEMINI_FALLBACK_MODEL` | No | `gemini-2.5-flash` | Fallback model id tried once if the primary model exhausts retries (or lacks budget for another primary retry) on transient errors. Defaults to `gemini-2.5-flash` when unset or blank; set to `none`, `off`, or `disabled` (case-insensitive) to disable. Ignored when equal to the primary model. |
 | `GEMINI_VOICE_API_KEY` | No | falls back to `GEMINI_API_KEY` | Optional Gemini API key for `POST /transcribe`. Falls back to `GEMINI_API_KEY` when unset or blank. |
 | `GEMINI_VOICE_MODEL` | No | `GEMINI_MODEL` | Optional model id override for `POST /transcribe`. Defaults to `GEMINI_MODEL` when unset or blank. |
-| `GEMINI_TIMEOUT_SECONDS` | No | `30` | Provider timeout. |
+| `GEMINI_TIMEOUT_SECONDS` | No | `30` | Per-attempt provider timeout cap in seconds (each attempt gets at least `10` seconds). |
+| `GEMINI_TOTAL_BUDGET_SECONDS` | No | `25` | Optional total retry budget in seconds across primary attempts and fallback. |
 | `CORS_ORIGINS` | No | `http://localhost:3000,https://voice-first-business-assistant.vercel.app` | Comma-separated browser origins for CORS. No credentials. |
 
 The key is read from the environment or from a git-ignored `.env`. It is never returned to the client.

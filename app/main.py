@@ -22,6 +22,7 @@ def build_provider(settings: Settings) -> LLMProvider | None:
         model=settings.gemini_model,
         timeout_seconds=settings.gemini_timeout_seconds,
         fallback_model=settings.gemini_fallback_model,
+        total_budget_seconds=settings.gemini_total_budget_seconds,
     )
 
 
@@ -33,6 +34,7 @@ def build_transcriber(settings: Settings) -> AudioTranscriber | None:
         model=settings.gemini_voice_model,
         timeout_seconds=settings.gemini_timeout_seconds,
         fallback_model=settings.gemini_fallback_model,
+        total_budget_seconds=settings.gemini_total_budget_seconds,
     )
 
 
