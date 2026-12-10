@@ -2,13 +2,24 @@
 
 from __future__ import annotations
 
+import logging
+
 from app.interpreter.continuation import Continuation, resolve_utterance
 from app.interpreter.corrections import replacement_clarification
 from app.interpreter.raw import Draft
 from app.interpreter.rules import analyze, draft_from_evidence
-from app.interpreter.validation import finalize, unknown_clarification
+from app.interpreter.validation import (
+    chitchat_clarification,
+    compound_request_clarification,
+    finalize,
+    unknown_clarification,
+    unsupported_profit_clarification,
+)
+from app.llm.errors import ProviderBadResponse, ProviderUnavailable
 from app.llm.provider import LLMProvider
 from app.schemas.responses import InterpretationResult
+
+logger = logging.getLogger(__name__)
 
 
 class EmptyUtterance(ValueError):
@@ -43,11 +54,24 @@ def interpret_text(
     if not cleaned:
         raise EmptyUtterance()
     evidence = analyze(cleaned)
+    if evidence.speech == "chitchat":
+        return chitchat_clarification()
+    if evidence.speech == "compound_request":
+        return compound_request_clarification()
+    if evidence.speech == "unsupported_profit":
+        return unsupported_profit_clarification()
     draft: Draft
     if evidence.speech == "unknown":
         if provider is None:
             return unknown_clarification()
-        draft = provider.interpret(cleaned, language)
+        try:
+            draft = provider.interpret(cleaned, language)
+        except (ProviderUnavailable, ProviderBadResponse) as exc:
+            logger.warning(
+                "LLM provider failed (%s); falling back to deterministic clarification.",
+                type(exc).__name__,
+            )
+            return unknown_clarification()
     else:
         draft = draft_from_evidence(evidence)
     return finalize(draft, cleaned)

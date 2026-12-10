@@ -14,7 +14,7 @@ from app.interpreter.raw import Draft
 from app.interpreter.rules import analyze
 from app.interpreter.service import interpret_text
 from app.interpreter.validation import decide, finalize
-from app.llm.errors import ProviderUnavailable
+from app.llm.errors import ProviderBadResponse, ProviderUnavailable
 from app.main import create_app
 
 SALE_TOTAL = "I sold five shirts for 900 birr total."
@@ -262,13 +262,20 @@ def test_unknown_text_without_a_provider_asks_for_intent() -> None:
     assert payload["missing_fields"] == ["intent"]
 
 
-def test_provider_failure_propagates() -> None:
+def test_provider_failure_falls_back_to_clarification() -> None:
     class Down:
         def interpret(self, text: str, language: str) -> Draft:
             raise ProviderUnavailable()
 
-    with pytest.raises(ProviderUnavailable):
-        interpret_text("Client took coffees home.", "en", Down())
+    class Bad:
+        def interpret(self, text: str, language: str) -> Draft:
+            raise ProviderBadResponse()
+
+    for provider in (Down(), Bad()):
+        payload = _data("Client took coffees home.", provider)
+        assert payload["type"] == "clarification"
+        assert payload["missing_fields"] == ["intent"]
+        assert "data" not in payload
 
 
 def test_each_apiece_and_per_item_are_unit_prices() -> None:

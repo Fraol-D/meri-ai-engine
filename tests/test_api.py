@@ -111,26 +111,31 @@ def test_malformed_request_is_422() -> None:
     assert client.post("/interpret", json={"text": "hi", "language": "1"}).status_code == 422
 
 
-def test_provider_unavailable_is_503() -> None:
+def test_provider_unavailable_falls_back_to_clarification() -> None:
     class Down:
         def interpret(self, text: str, language: str) -> Draft:
             raise ProviderUnavailable()
 
     client = TestClient(create_app(Down()))
     response = client.post("/interpret", json={"text": "Client took coffees home."})
-    assert response.status_code == 503
-    assert response.json() == {"detail": "Interpretation provider is unavailable."}
+    assert response.status_code == 200
+    body = response.json()
+    assert body["type"] == "clarification"
+    assert body["missing_fields"] == ["intent"]
     assert "key" not in response.text.lower()
 
 
-def test_provider_bad_response_is_502() -> None:
+def test_provider_bad_response_falls_back_to_clarification() -> None:
     class Bad:
         def interpret(self, text: str, language: str) -> Draft:
             raise ProviderBadResponse()
 
     client = TestClient(create_app(Bad()))
     response = client.post("/interpret", json={"text": "Client took coffees home."})
-    assert response.status_code == 502
+    assert response.status_code == 200
+    body = response.json()
+    assert body["type"] == "clarification"
+    assert body["missing_fields"] == ["intent"]
     assert "secret" not in response.text.lower()
 
 

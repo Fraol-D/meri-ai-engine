@@ -55,9 +55,50 @@ def unknown_clarification() -> ClarificationResult:
     )
 
 
+def chitchat_clarification() -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question=(
+            "Hi! I'm Meri, your business assistant. I can record sales, purchases, "
+            "expenses, inventory adjustments, and customer debts, or answer questions "
+            "about your sales, purchases, expenses, inventory, and debts."
+        ),
+        missing_fields=["intent"],
+    )
+
+
+def compound_request_clarification() -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question=(
+            "Please send one request at a time—for example, record the transaction "
+            "first, then ask your business question."
+        ),
+        missing_fields=["intent"],
+    )
+
+
+def unsupported_profit_clarification() -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question=(
+            "Profit calculation is not supported yet because cost of goods sold "
+            "is not tracked per sale. You can ask about your total sales, purchases, "
+            "expenses, inventory, or customer debts."
+        ),
+        missing_fields=["intent"],
+    )
+
+
 def finalize(draft: Draft, text: str) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
+    if evidence.speech == "chitchat":
+        return chitchat_clarification()
+    if evidence.speech == "compound_request":
+        return compound_request_clarification()
+    if evidence.speech == "unsupported_profit":
+        return unsupported_profit_clarification()
     if evidence.speech == "query" or (draft.kind == "query" and evidence.speech == "query"):
         return QueryResult(type="query", query=text.strip())
     if evidence.speech != "unknown":
@@ -277,8 +318,8 @@ def _public_data(draft: Draft) -> dict[str, object]:
         data["customer"] = draft.customer
     if event == "purchase" and draft.supplier:
         data["supplier"] = draft.supplier
-    if draft.currency and event != "inventory_adjustment":
-        data["currency"] = draft.currency
+    if event in {"sale", "purchase", "expense", "customer_debt"}:
+        data["currency"] = draft.currency or "ETB"
     if draft.date:
         data["date"] = draft.date
     return {key: value for key, value in data.items() if value is not None}

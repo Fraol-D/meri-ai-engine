@@ -36,9 +36,9 @@ def test_birr_is_never_returned_as_birr() -> None:
     assert payload["data"]["currency"] != "BIRR"
 
 
-def test_missing_currency_is_omitted() -> None:
+def test_missing_currency_defaults_to_etb() -> None:
     payload = _dump("I sold five shirts for 900 total.")
-    assert "currency" not in payload["data"]
+    assert payload["data"]["currency"] == "ETB"
     assert payload["data"]["amount"] == 900
 
 

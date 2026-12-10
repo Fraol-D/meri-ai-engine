@@ -10,7 +10,15 @@ import re
 from dataclasses import dataclass
 
 from app.interpreter.corrections import partition_corrections, revise_corrections
-from app.interpreter.rules import TOTAL_RE, UNIT_CUE_RE, analyze
+from app.interpreter.normalization import find_concrete_dates, mask_spans
+from app.interpreter.rules import (
+    NUMBER_RE,
+    TOTAL_RE,
+    UNIT_CUE_RE,
+    _is_money,
+    _parse_number,
+    analyze,
+)
 
 # The production frontend posts one string. It has no context object.
 _FRONTEND_CONTINUATION_RE = re.compile(
@@ -21,12 +29,37 @@ _FRONTEND_CONTINUATION_RE = re.compile(
     r"(?:\n\s*Resolve the original request using the clarification answer\.?)?\s*\Z",
     re.IGNORECASE | re.DOTALL,
 )
-_SCOPE_ANSWER_RE = re.compile(
-    r"^(?:it(?:'s| is)\s+)?(?P<cue>each(?:\s+one)?|apiece|a\s+piece|per\s+\w+|"
-    r"the\s+total|in\s+total|altogether|total|for\s+all(?:\s+of\s+them)?|"
-    r"all\s+of\s+them)\s*[.!?]*$",
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:okay|ok|yes|yeah|yep|sure|alright|right)\s*[,!:.]?\s+)+",
     re.IGNORECASE,
 )
+_STANDALONE_POLITE_RE = re.compile(
+    r"^(?:okay|ok|yes|yeah|yep|sure|alright|right)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_ANSWER_PART_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\r?\n+")
+_SCOPE_ANSWER_RE = re.compile(
+    r"^(?:(?:it(?:'s|\s+(?:is|was))|that(?:'s|\s+(?:is|was))|"
+    r"(?:the\s+)?(?:price|cost|amount)\s+(?:is|was))\s+)?"
+    r"(?P<cue>"
+    r"(?:for\s+)?each(?:\s+(?:one|[a-z]+))?|"
+    r"apiece|a\s+piece|per\s+[a-z]+|"
+    r"(?:the\s+|a\s+)?unit\s+(?:price|cost)|"
+    r"(?:the\s+)?total(?:\s+(?:amount|price|cost))?(?:\s+for\s+all(?:\s+\S+){0,3})?|"
+    r"in\s+total|altogether|"
+    r"for\s+all(?:\s+\S+){0,3}|all\s+of\s+them"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_BARE_NUMBER_RE = re.compile(
+    rf"^(?P<number>{NUMBER_RE.pattern})\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_PRICE_PHRASE_RE = re.compile(
+    r"\b(?:with\s+(?:a\s+)?price(?:\s+of)?|at\s+(?:a\s+)?price(?:\s+of)?|price\s+of)\b",
+    re.IGNORECASE,
+)
+_VAGUE_QUANTIFIER_PREFIX_RE = r"(?:(?:a\s+few|a\s+lot\s+of|lots\s+of|some|many|several)\s+)?"
 _NEW_REQUEST_RE = re.compile(
     r"^(?:how\b|what(?:'s|s)?\b|who\b|where\b|when\b|which\b|why\b|"
     r"(?:did|do|have|am|is|are)\s+(?:i|we|you|there)\b|"
@@ -46,15 +79,31 @@ _CONVERSATIONAL_CHITCHAT_RE = re.compile(
     r"never\s*mind\b|cancel\b|forget\s+it\b)",
     re.IGNORECASE,
 )
-_LEADING_PRICE_RE = re.compile(r"^(?:for|at)\s+", re.IGNORECASE)
+_LEADING_PRICE_RE = re.compile(
+    r"^(?:(?:with\s+(?:a\s+)?(?:unit\s+)?price(?:\s+of)?|at\s+(?:a\s+)?(?:unit\s+)?price(?:\s+of)?|"
+    r"for|at)\s+)",
+    re.IGNORECASE,
+)
 _TOTAL_CUES = {
     "total",
     "the total",
+    "total amount",
+    "the total amount",
+    "total price",
+    "the total price",
     "in total",
     "altogether",
     "for all",
     "for all of them",
     "all of them",
+}
+_UNIT_CUES = {
+    "each",
+    "each one",
+    "unit price",
+    "the unit price",
+    "a unit price",
+    "per unit",
 }
 
 
@@ -147,6 +196,10 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
     answer = answer.strip()
     if not answer:
         return _ComposeResult(original)
+    missing_set = {field.strip().lower() for field in missing if field.strip()}
+    if "intent" in missing_set:
+        # Prior turn had no active transaction (chitchat, profit, or unknown).
+        return _ComposeResult(answer)
     if _is_unrelated_conversational(answer):
         return _ComposeResult(answer, unrelated=True)
     if _is_new_request(answer):
@@ -162,7 +215,7 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
     head, clauses = partition_corrections(answer)
     if clauses:
         if head:
-            nested = _compose(original, head, missing)
+            nested = _compose(original, head, ())
             if nested.unresolved or nested.unrelated:
                 return nested
             base = nested.text
@@ -175,18 +228,53 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
             ambiguous_number=revised.ambiguous_number,
         )
 
-    scope = _SCOPE_ANSWER_RE.match(answer)
+    parts = _split_answer_parts(answer)
+    if len(parts) > 1:
+        current = original
+        last_index = len(parts) - 1
+        for index, part in enumerate(parts):
+            is_final = index == last_index
+            part_missing = missing if is_final else ()
+            step = _compose_single(current, part, part_missing, is_final=is_final)
+            if step.unresolved or step.unrelated:
+                return step
+            current = step.text
+        return _ComposeResult(current)
+
+    return _compose_single(original, answer, missing, is_final=True)
+
+
+def _compose_single(
+    original: str,
+    answer: str,
+    missing: tuple[str, ...],
+    *,
+    is_final: bool,
+) -> _ComposeResult:
+    cleaned_answer = _strip_polite_prefix(answer)
+    scope = _SCOPE_ANSWER_RE.match(cleaned_answer)
     if scope is not None:
         return _ComposeResult(_ensure_cue(original, _scope_cue(scope.group("cue"))))
 
-    if analyze(answer).money is None:
+    bare = _BARE_NUMBER_RE.match(cleaned_answer)
+    if bare is not None:
+        attached = _attach_bare_number(
+            original,
+            bare.group("number"),
+            missing,
+            is_final=is_final,
+        )
+        if attached is not None:
+            return _ComposeResult(attached)
+
+    if analyze(cleaned_answer).money is None:
         base = original.rstrip().rstrip(".!?")
         return _ComposeResult(f"{base}. {answer.rstrip('.!?')}.")
 
-    phrase = _LEADING_PRICE_RE.sub("", answer).rstrip(".!? ")
+    phrase = _LEADING_PRICE_RE.sub("", cleaned_answer).rstrip(".!? ")
     has_unit = UNIT_CUE_RE.search(phrase) is not None
     has_total = TOTAL_RE.search(phrase) is not None
-    if not has_unit and not has_total and _price_is_the_total(original, missing):
+    if not has_unit and not has_total and _price_is_the_total(original, missing, cleaned_answer):
         phrase = f"{phrase} total"
         has_total = True
     if _same_price(original, phrase):
@@ -199,6 +287,28 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
     return _ComposeResult(_attach_price(original, phrase))
 
 
+def _split_answer_parts(answer: str) -> list[str]:
+    """Split accumulated multi-turn clarification answers into ordered parts."""
+    raw_parts = [part.strip() for part in _ANSWER_PART_SPLIT_RE.split(answer.strip()) if part.strip()]
+    if len(raw_parts) == 1:
+        comma_parts = [part.strip() for part in re.split(r",\s+", raw_parts[0]) if part.strip()]
+        if len(comma_parts) == 2 and _is_number_and_scope_pair(comma_parts[0], comma_parts[1]):
+            return comma_parts
+        return raw_parts
+    non_filler = [part for part in raw_parts if _STANDALONE_POLITE_RE.match(part) is None]
+    return non_filler or raw_parts
+
+
+def _is_number_and_scope_pair(left: str, right: str) -> bool:
+    left_clean = _strip_polite_prefix(left)
+    right_clean = _strip_polite_prefix(right)
+    left_num = _BARE_NUMBER_RE.match(left_clean) is not None
+    right_num = _BARE_NUMBER_RE.match(right_clean) is not None
+    left_scope = _SCOPE_ANSWER_RE.match(left_clean) is not None
+    right_scope = _SCOPE_ANSWER_RE.match(right_clean) is not None
+    return (left_num and right_scope) or (left_scope and right_num)
+
+
 def _join_clauses(base: str, clauses: list[str]) -> str:
     prefix = base.strip()
     tail = " ".join(clause.strip() for clause in clauses)
@@ -209,19 +319,132 @@ def _join_clauses(base: str, clauses: list[str]) -> str:
     return f"{prefix} {tail}"
 
 
-def _price_is_the_total(original: str, missing: tuple[str, ...]) -> bool:
+def _price_is_the_total(
+    original: str,
+    missing: tuple[str, ...],
+    answer: str = "",
+) -> bool:
     """An amount supplied for the first time answers "how much was the sale?"
 
     A price already sitting next to a quantity stays ambiguous until the user
     says total or each. ``amount_scope`` in the missing fields means the same.
+    Phrasings like "with price of 3,200 ETB" on a multi-item trade also stay
+    ambiguous so the user confirms total vs per-unit.
     """
     names = {field.strip().lower() for field in missing}
     if "amount_scope" in names:
         return False
     evidence = analyze(original)
+    if (
+        answer
+        and _AMBIGUOUS_PRICE_PHRASE_RE.search(answer) is not None
+        and evidence.speech in {"sale", "purchase"}
+        and evidence.quantity is not None
+        and evidence.quantity > 1
+    ):
+        return False
     if evidence.money is None:
         return True
     return "amount" in names
+
+
+def _strip_polite_prefix(text: str) -> str:
+    stripped = _POLITE_PREFIX_RE.sub("", text.strip())
+    return stripped or text.strip()
+
+
+def _attach_bare_number(
+    original: str,
+    number_surface: str,
+    missing: tuple[str, ...],
+    *,
+    is_final: bool = True,
+) -> str | None:
+    """Attach a bare numeric clarification answer only when unambiguous.
+
+    Requires exactly one of ``amount`` or ``quantity`` to be missing so a bare
+    number is never guessed when both are missing. When only ``amount_scope``
+    is pending on the final answer, a bare number confirms or supplies the total
+    instead of looping forever on the same scope question.
+    """
+    parsed = _parse_number(number_surface)
+    if parsed is None or parsed <= 0:
+        return None
+    names = {field.strip().lower() for field in missing if field.strip()}
+    evidence = analyze(original)
+    if "amount_scope" in names and "quantity" not in names and "amount" not in names:
+        if not is_final:
+            return original
+        if evidence.speech in {"sale", "purchase"} and evidence.money is not None:
+            if parsed == evidence.money:
+                return _ensure_cue(original, "total")
+            return _replace_money_with_total(original, number_surface)
+        return None
+
+    if "amount" in names and "quantity" in names:
+        return None
+    if "amount" in names:
+        role = "amount"
+    elif "quantity" in names:
+        role = "quantity"
+    elif not names:
+        missing_amount = evidence.money is None and evidence.speech in {
+            "sale",
+            "purchase",
+            "expense",
+            "customer_debt",
+        }
+        missing_qty = (
+            (evidence.quantity is None or evidence.vague_quantity)
+            and evidence.speech in {"sale", "purchase", "inventory_adjustment"}
+        )
+        if not missing_amount and not missing_qty:
+            if (
+                is_final
+                and evidence.speech in {"sale", "purchase"}
+                and evidence.amount_scope == "ambiguous"
+                and evidence.money is not None
+            ):
+                if parsed == evidence.money:
+                    return _ensure_cue(original, "total")
+                return _replace_money_with_total(original, number_surface)
+            if not is_final and evidence.money is not None and parsed == evidence.money:
+                return original
+            return None
+        if missing_amount == missing_qty:
+            return None
+        role = "amount" if missing_amount else "quantity"
+    else:
+        return None
+
+    if role == "amount":
+        if evidence.speech in {"sale", "purchase"} and _price_is_the_total(original, missing):
+            return _attach_price(original, f"{number_surface} total")
+        return _attach_price(original, number_surface)
+
+    if not evidence.item:
+        return None
+    pattern = re.compile(
+        rf"\b{_VAGUE_QUANTIFIER_PREFIX_RE}({re.escape(evidence.item)})\b",
+        re.IGNORECASE,
+    )
+    if pattern.search(original) is None:
+        return None
+    rewritten = pattern.sub(f"{number_surface} \\1", original, count=1)
+    return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+
+
+def _replace_money_with_total(original: str, number_surface: str) -> str:
+    _, _, date_spans = find_concrete_dates(original)
+    masked = mask_spans(original, date_spans)
+    for match in NUMBER_RE.finditer(masked):
+        after = masked[match.end() : match.end() + 32]
+        before = masked[max(0, match.start() - 24) : match.start()]
+        full_before = masked[: match.start()]
+        if _is_money(before, after, full_before):
+            replaced = original[: match.start()] + number_surface + original[match.end() :]
+            return _ensure_cue(replaced, "total")
+    return _attach_price(original, f"{number_surface} total")
 
 
 def _is_new_request(answer: str) -> bool:
@@ -234,18 +457,45 @@ def _is_unrelated_conversational(answer: str) -> bool:
 
 def _scope_cue(cue: str) -> str:
     normalized = re.sub(r"\s+", " ", cue.strip().lower())
-    if normalized in _TOTAL_CUES:
+    if (
+        normalized in _TOTAL_CUES
+        or normalized.startswith("total")
+        or normalized.startswith("the total")
+        or normalized.startswith("for all")
+        or normalized in {"in total", "altogether", "all of them"}
+    ):
         return "total"
-    if normalized in {"each", "each one"}:
+    if (
+        normalized in _UNIT_CUES
+        or normalized.startswith("for each")
+        or normalized.startswith("each")
+        or normalized.endswith("unit price")
+        or normalized.endswith("unit cost")
+    ):
         return "each"
     return normalized
 
 
 def _ensure_cue(original: str, cue: str) -> str:
     base = original.strip().rstrip(".!?")
-    if cue == "total" and TOTAL_RE.search(base):
-        return f"{base}."
-    if cue != "total" and UNIT_CUE_RE.search(base):
+    if cue == "total":
+        base = re.sub(
+            r"\s*\b(?:each(?:\s+one)?|apiece|a\s+piece\b(?!\s+of\b)|unit\s+price|"
+            r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)[A-Za-z]+)\b",
+            "",
+            base,
+            flags=re.IGNORECASE,
+        ).strip()
+        if TOTAL_RE.search(base):
+            return f"{base}."
+        return f"{base} total."
+    base = re.sub(
+        r"\s*\b(?:in\s+total|altogether|total)\b",
+        "",
+        base,
+        flags=re.IGNORECASE,
+    ).strip()
+    if UNIT_CUE_RE.search(base):
         return f"{base}."
     return f"{base} {cue}."
 
