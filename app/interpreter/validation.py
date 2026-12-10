@@ -52,6 +52,7 @@ def unknown_clarification() -> ClarificationResult:
             "debt, or a business question."
         ),
         missing_fields=["intent"],
+        reply_kind="info",
     )
 
 
@@ -128,6 +129,7 @@ def chitchat_clarification() -> ClarificationResult:
             "about your sales, purchases, expenses, inventory, and debts."
         ),
         missing_fields=["intent"],
+        reply_kind="info",
     )
 
 
@@ -139,6 +141,7 @@ def compound_request_clarification() -> ClarificationResult:
             "first, then ask your business question."
         ),
         missing_fields=["intent"],
+        reply_kind="info",
     )
 
 
@@ -151,6 +154,7 @@ def unsupported_profit_clarification() -> ClarificationResult:
             "expenses, inventory, or customer debts."
         ),
         missing_fields=["intent"],
+        reply_kind="info",
     )
 
 

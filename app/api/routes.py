@@ -144,9 +144,13 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
         return None
     previous = context.previous_result
     missing = tuple(previous.missing_fields) if previous is not None else ()
-    # The question is accepted and ignored. Only the original utterance is
-    # evidence, so a question that mentions a quantity cannot invent one.
+    question = (
+        previous.question.strip()
+        if previous is not None and previous.question and previous.question.strip()
+        else None
+    )
     return Continuation(
         original_text=context.original_text.strip(),
         missing_fields=missing,
+        question=question,
     )

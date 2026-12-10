@@ -95,6 +95,7 @@ class ClarificationResult(BaseModel):
     question: str = Field(min_length=1)
     missing_fields: list[str] = Field(min_length=1)
     options: list[str] | None = None
+    reply_kind: Literal["info"] | None = None
 
     @model_validator(mode="after")
     def question_is_user_facing(self) -> ClarificationResult:
