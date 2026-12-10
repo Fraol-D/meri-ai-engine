@@ -9,7 +9,7 @@ import random
 import re
 import time
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx
 from pydantic import ValidationError
@@ -27,6 +27,7 @@ DEFAULT_JITTER_SECONDS = 0.1
 DEFAULT_TOTAL_BUDGET_SECONDS = 8.0
 MIN_SERVER_DEADLINE_SECONDS = 10
 _MAX_LOG_MESSAGE_CHARS = 200
+_T = TypeVar("_T")
 
 
 class ChatClient(Protocol):
@@ -77,11 +78,47 @@ class GeminiChatClient:
         self._client_factory = client_factory
 
     def complete(self, messages: list[dict[str, str]]) -> LLMRaw:
+        content = self._run_with_retries(
+            lambda model, timeout_seconds, client: self._invoke_generate(
+                messages,
+                model=model,
+                timeout_seconds=timeout_seconds,
+                client=client,
+            ),
+            manage_sdk_client=self._uses_default_generate(),
+        )
+        return _parse_raw(content)
+
+    def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        *,
+        instruction: str,
+    ) -> str:
+        return self._run_with_retries(
+            lambda model, timeout_seconds, client: self._generate_transcription(
+                audio_bytes,
+                mime_type,
+                instruction=instruction,
+                model=model,
+                timeout_seconds=timeout_seconds,
+                client=client,
+            ),
+            manage_sdk_client=True,
+        )
+
+    def _run_with_retries(
+        self,
+        invoke: Callable[[str, float, Any], _T],
+        *,
+        manage_sdk_client: bool = True,
+    ) -> _T:
         start = self._monotonic()
         deadline = start + self._total_budget_seconds
         total_primary_attempts = 1 + self._max_retries
         sdk_client: Any = None
-        if self._uses_default_generate():
+        if manage_sdk_client:
             initial_timeout = min(self._timeout, self._total_budget_seconds)
             sdk_client = self._create_sdk_client(initial_timeout)
 
@@ -101,12 +138,7 @@ class GeminiChatClient:
 
                 attempt_timeout = min(self._timeout, remaining)
                 try:
-                    content = self._invoke_generate(
-                        messages,
-                        model=self._model,
-                        timeout_seconds=attempt_timeout,
-                        client=sdk_client,
-                    )
+                    result = invoke(self._model, attempt_timeout, sdk_client)
                 except ProviderBadResponse:
                     logger.warning(
                         "Gemini returned an invalid response: model=%s attempt=%d",
@@ -153,7 +185,7 @@ class GeminiChatClient:
                     self._model,
                     attempt,
                 )
-                return _parse_raw(content)
+                return result
 
             if exhausted_transient and self._fallback_model is not None:
                 remaining = deadline - self._monotonic()
@@ -167,12 +199,7 @@ class GeminiChatClient:
                         attempt_timeout,
                     )
                     try:
-                        content = self._invoke_generate(
-                            messages,
-                            model=self._fallback_model,
-                            timeout_seconds=attempt_timeout,
-                            client=sdk_client,
-                        )
+                        result = invoke(self._fallback_model, attempt_timeout, sdk_client)
                     except ProviderBadResponse:
                         logger.warning(
                             "Gemini fallback returned an invalid response: model=%s attempt=%d",
@@ -194,7 +221,7 @@ class GeminiChatClient:
                         self._fallback_model,
                         fallback_attempt,
                     )
-                    return _parse_raw(content)
+                    return result
 
             raise ProviderUnavailable() from None
         finally:
@@ -244,6 +271,40 @@ class GeminiChatClient:
         if not content or not content.strip():
             raise ProviderBadResponse()
         return content
+
+    def _generate_transcription(
+        self,
+        audio_bytes: bytes,
+        mime_type: str,
+        *,
+        instruction: str,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        client: Any = None,
+    ) -> str:
+        try:
+            from google.genai import types
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Gemini SDK import failed: %s", type(exc).__name__)
+            raise ProviderUnavailable() from None
+
+        effective_model = model or self._model
+        effective_timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        sdk_client = client if client is not None else self._create_sdk_client(effective_timeout)
+
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+        response = sdk_client.models.generate_content(
+            model=effective_model,
+            contents=[instruction, audio_part],
+            config=types.GenerateContentConfig(
+                temperature=0,
+                http_options=_build_http_options(types, effective_timeout),
+            ),
+        )
+        content = getattr(response, "text", None)
+        if content is None:
+            return ""
+        return str(content).strip()
 
     def _create_sdk_client(self, timeout_seconds: float) -> Any:
         if self._client_factory is not None:

@@ -115,6 +115,12 @@ InterpretationResult = Annotated[
 ]
 
 
+class TranscribeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+
+
 def _check_ranges(event_type: str, data: EventData) -> None:
     if event_type in {"sale", "purchase"}:
         if data.quantity is None or data.quantity <= 0 or data.amount is None or data.amount <= 0:
