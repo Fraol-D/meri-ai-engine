@@ -223,7 +223,7 @@ def test_scenario_b_standalone_profit_question_returns_unsupported_yet(text: str
     assert "not supported yet" in lowered
 
 
-def test_scenario_b_bought_30_shoes_then_bare_70000_defaults_currency_etb() -> None:
+def test_scenario_b_bought_30_shoes_then_bare_70000_asks_scope_and_defaults_etb() -> None:
     original = "I bought 30 shoes."
     turn1 = _interpret(original)
     assert turn1 == {
@@ -236,6 +236,16 @@ def test_scenario_b_bought_30_shoes_then_bare_70000_defaults_currency_etb() -> N
         _frontend_continuation(original, turn1["question"], turn1["missing_fields"], "70,000")
     )
     assert turn2 == {
+        "type": "clarification",
+        "question": "Is 70,000 the total for all 30 shoes, or 70,000 per shoe?",
+        "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
+    }
+
+    turn3 = _interpret(
+        _frontend_continuation(original, turn2["question"], turn2["missing_fields"], "total")
+    )
+    assert turn3 == {
         "type": "create_event",
         "event_type": "purchase",
         "data": {
@@ -648,7 +658,7 @@ def test_self_correction_cues_use_last_stated_amount(text: str) -> None:
     ],
 )
 def test_self_correction_inside_clarification_answer_uses_last_amount(answer: str) -> None:
-    payload = _interpret(
+    scope = _interpret(
         _frontend_continuation(
             "I bought 30 shoes.",
             "How much was the purchase?",
@@ -656,7 +666,21 @@ def test_self_correction_inside_clarification_answer_uses_last_amount(answer: st
             answer,
         )
     )
-    assert payload == {
+    assert scope["type"] == "clarification"
+    assert scope["missing_fields"] == ["amount_scope"]
+    assert scope["options"] == ["Total", "Each"]
+    assert "80,000" in scope["question"]
+    assert "70,000" not in scope["question"]
+
+    resolved = _interpret(
+        _frontend_continuation(
+            "I bought 30 shoes.",
+            "How much was the purchase?",
+            ["amount"],
+            f"{answer} total",
+        )
+    )
+    assert resolved == {
         "type": "create_event",
         "event_type": "purchase",
         "data": {

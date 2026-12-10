@@ -34,7 +34,7 @@ _FRONTEND_CONTINUATION_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _POLITE_PREFIX_RE = re.compile(
-    r"^(?:(?:okay|ok|yes|yeah|yep|sure|alright|right)\s*[,!:.]?\s+)+",
+    r"^(?:(?:okay|ok|yes|yeah|yep|sure|alright|right)(?:\s*[,!:.]\s*|\s+))+",
     re.IGNORECASE,
 )
 _STANDALONE_POLITE_RE = re.compile(
@@ -47,7 +47,7 @@ _SCOPE_ANSWER_RE = re.compile(
     r"(?:the\s+)?(?:price|cost|amount)\s+(?:is|was))\s+)?"
     r"(?P<cue>"
     r"(?:for\s+)?each(?:\s+(?:one|[a-z]+))?|"
-    r"apiece|a\s+piece|per\s+[a-z]+|"
+    r"apiece|a\s+piece|per\s+[a-z]+(?:\s+of\s+[a-z]+)?|"
     r"(?:the\s+|a\s+)?unit\s+(?:price|cost)|"
     r"(?:the\s+)?total(?:\s+(?:amount|price|cost))?(?:\s+for\s+all(?:\s+\S+){0,3})?|"
     r"in\s+total|all\s+together|altogether|"
@@ -55,12 +55,17 @@ _SCOPE_ANSWER_RE = re.compile(
     r")\s*[.!?]*$",
     re.IGNORECASE,
 )
-_BARE_NUMBER_RE = re.compile(
-    rf"^(?P<number>{NUMBER_RE.pattern})\s*[.!?]*$",
+_SCOPE_QUESTION_PARTS_RE = re.compile(
+    r"^\s*Is\s+"
+    r"(?P<price>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp))?)"
+    r"\s+the\s+total\s+for\s+all\s+"
+    r"(?P<qty>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z]+)\s+"
+    r"(?P<item>.+?),\s+or\s+(?P=price)\s+per\s+",
     re.IGNORECASE,
 )
-_AMBIGUOUS_PRICE_PHRASE_RE = re.compile(
-    r"\b(?:with\s+(?:a\s+)?price(?:\s+of)?|at\s+(?:a\s+)?price(?:\s+of)?|price\s+of)\b",
+_BARE_NUMBER_RE = re.compile(
+    rf"^(?P<number>{NUMBER_RE.pattern})\s*[.!?]*$",
     re.IGNORECASE,
 )
 _VAGUE_QUANTIFIER_PREFIX_RE = r"(?:(?:a\s+few|a\s+lot\s+of|lots\s+of|some|many|several)\s+)?"
@@ -120,6 +125,7 @@ class Continuation:
 
     original_text: str
     missing_fields: tuple[str, ...] = ()
+    question: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,7 @@ class _ParsedContinuation:
     original: str
     answer: str
     missing_fields: tuple[str, ...]
+    question: str | None = None
 
 
 def resolve_utterance(text: str, continuation: Continuation | None = None) -> ResolvedUtterance:
@@ -154,14 +161,22 @@ def resolve_utterance(text: str, continuation: Continuation | None = None) -> Re
     if continuation is not None and continuation.original_text.strip():
         original = continuation.original_text.strip()
         missing = continuation.missing_fields
+        question = continuation.question
         answer = normalized
         if parsed is not None:
             answer = parsed.answer
             if not missing:
                 missing = parsed.missing_fields
-        composed = _compose(original, answer, missing)
+            if not question:
+                question = parsed.question
+        composed = _compose(original, answer, missing, question=question)
     elif parsed is not None:
-        composed = _compose(parsed.original, parsed.answer, parsed.missing_fields)
+        composed = _compose(
+            parsed.original,
+            parsed.answer,
+            parsed.missing_fields,
+            question=parsed.question,
+        )
     else:
         composed = _ComposeResult(normalized)
     if composed.unrelated:
@@ -191,14 +206,22 @@ def _parse_frontend_continuation(text: str) -> _ParsedContinuation | None:
         for field in raw_fields.split(",")
         if field.strip()
     )
+    raw_question = (match.group("question") or "").strip()
     return _ParsedContinuation(
         original=match.group("original").strip(),
         answer=match.group("answer").strip(),
         missing_fields=fields,
+        question=raw_question or None,
     )
 
 
-def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeResult:
+def _compose(
+    original: str,
+    answer: str,
+    missing: tuple[str, ...],
+    *,
+    question: str | None = None,
+) -> _ComposeResult:
     original = original.strip()
     answer = normalize_inline_corrections(answer.strip())
     if not answer:
@@ -216,6 +239,8 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
         return _ComposeResult(answer)
     if not original:
         return _ComposeResult(answer)
+
+    original = _apply_scope_question_context(original, answer, missing_set, question)
 
     # Peel a correction before a price answer is glued onto the original.
     # Otherwise "price is 2000" becomes another number beside the old price.
@@ -248,7 +273,12 @@ def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeRe
             current = step.text
         return _ComposeResult(current)
 
-    return _compose_single(original, answer, missing, is_final=True)
+    result = _compose_single(original, answer, missing, is_final=True)
+    if not result.unresolved and not result.unrelated:
+        recovered = _recover_missing_scope_qty(result.text, missing_set, question)
+        if recovered != result.text:
+            return _ComposeResult(recovered)
+    return result
 
 
 def _compose_single(
@@ -281,7 +311,7 @@ def _compose_single(
     phrase = _LEADING_PRICE_RE.sub("", cleaned_answer).rstrip(".!? ")
     has_unit = UNIT_CUE_RE.search(phrase) is not None
     has_total = TOTAL_RE.search(phrase) is not None
-    if not has_unit and not has_total and _price_is_the_total(original, missing, cleaned_answer):
+    if not has_unit and not has_total and _price_is_the_total(original, missing):
         phrase = f"{phrase} total"
         has_total = True
     if _same_price(original, phrase):
@@ -292,8 +322,12 @@ def _compose_single(
         finished = original if original.endswith(".") else f"{original.rstrip('.!?')}."
         return _ComposeResult(finished)
     names = {field.strip().lower() for field in missing if field.strip()}
-    if not has_unit and not has_total and (
-        "amount_scope" in names or analyze(original).amount_scope == "ambiguous"
+    original_ev = analyze(original)
+    if (
+        not has_unit
+        and not has_total
+        and original_ev.money is not None
+        and ("amount_scope" in names or original_ev.amount_scope == "ambiguous")
     ):
         answer_ev = analyze(phrase)
         if answer_ev.money_surface is not None:
@@ -337,29 +371,104 @@ def _join_clauses(base: str, clauses: list[str]) -> str:
     return f"{prefix} {tail}"
 
 
+def _apply_scope_question_context(
+    original: str,
+    answer: str,
+    missing_set: set[str],
+    question: str | None,
+) -> str:
+    """Recover the user-supplied amount/quantity echoed in a pending scope question.
+
+    Only applies when the caller sent an amount_scope clarification whose
+    previous turn already supplied the missing price (or quantity) and the
+    current answer line carries only the latest reply (e.g. "Okay, per shoe").
+    """
+    if not question or (missing_set and "amount_scope" not in missing_set):
+        return original
+    q_match = _SCOPE_QUESTION_PARTS_RE.match(question)
+    if q_match is None:
+        return original
+    q_price = q_match.group("price").strip()
+    q_qty_raw = q_match.group("qty").strip()
+    q_qty = q_qty_raw if _parse_number(q_qty_raw) is not None else None
+    orig_ev = analyze(original)
+    answer_has_number = NUMBER_RE.search(answer) is not None
+    updated = original
+
+    if (
+        orig_ev.money is None
+        and "amount" not in missing_set
+        and orig_ev.speech in {"sale", "purchase", "customer_debt"}
+    ):
+        if not answer_has_number:
+            updated = _attach_price(updated, q_price)
+        else:
+            bare = _BARE_NUMBER_RE.match(_strip_polite_prefix(answer))
+            q_price_num = NUMBER_RE.search(q_price)
+            if (
+                bare is not None
+                and q_price_num is not None
+                and _parse_number(bare.group("number")) == _parse_number(q_price_num.group(1))
+            ):
+                updated = _attach_price(updated, q_price)
+
+    if (
+        not answer_has_number
+        and "quantity" not in missing_set
+        and (orig_ev.quantity is None or orig_ev.vague_quantity)
+        and q_qty is not None
+        and orig_ev.speech in {"sale", "purchase"}
+        and orig_ev.item
+    ):
+        attached = _attach_bare_number(updated, q_qty, ("quantity",))
+        if attached is not None:
+            updated = attached
+
+    return updated
+
+
+def _recover_missing_scope_qty(
+    text: str,
+    missing_set: set[str],
+    question: str | None,
+) -> str:
+    if (
+        not question
+        or "quantity" in missing_set
+        or (missing_set and "amount_scope" not in missing_set)
+    ):
+        return text
+    q_match = _SCOPE_QUESTION_PARTS_RE.match(question)
+    if q_match is None:
+        return text
+    q_qty_raw = q_match.group("qty").strip()
+    if _parse_number(q_qty_raw) is None:
+        return text
+    ev = analyze(text)
+    if (ev.quantity is None or ev.vague_quantity) and ev.speech in {"sale", "purchase"} and ev.item:
+        attached = _attach_bare_number(text, q_qty_raw, ("quantity",))
+        if attached is not None:
+            return attached
+    return text
+
+
 def _price_is_the_total(
     original: str,
     missing: tuple[str, ...],
-    answer: str = "",
 ) -> bool:
-    """An amount supplied for the first time answers "how much was the sale?"
+    """Only assume total for a bare price when the trade has quantity == 1.
 
-    A price already sitting next to a quantity stays ambiguous until the user
-    says total or each. ``amount_scope`` in the missing fields means the same.
-    Phrasings like "with price of 3,200 ETB" on a multi-item trade also stay
-    ambiguous so the user confirms total vs per-unit.
+    For multi-item sales/purchases (quantity > 1) or unknown quantity, a bare
+    price with no total/each cue stays ambiguous so the engine asks scope
+    instead of guessing total.
     """
     names = {field.strip().lower() for field in missing}
     if "amount_scope" in names:
         return False
     evidence = analyze(original)
-    if (
-        answer
-        and _AMBIGUOUS_PRICE_PHRASE_RE.search(answer) is not None
-        and evidence.speech in {"sale", "purchase"}
-        and evidence.quantity is not None
-        and evidence.quantity > 1
-    ):
+    if evidence.speech in {"sale", "purchase", "customer_debt"}:
+        if evidence.quantity is not None and evidence.quantity == 1:
+            return True
         return False
     if evidence.money is None:
         return True
@@ -393,10 +502,12 @@ def _attach_bare_number(
     if "amount_scope" in names and "quantity" not in names and "amount" not in names:
         if not is_final:
             return original
-        if evidence.speech in {"sale", "purchase", "customer_debt"} and evidence.money is not None:
-            if parsed == evidence.money:
-                return original
-            return _replace_money_preserving_scope(original, number_surface)
+        if evidence.speech in {"sale", "purchase", "customer_debt"}:
+            if evidence.money is not None:
+                if parsed == evidence.money:
+                    return original
+                return _replace_money_preserving_scope(original, number_surface)
+            return _attach_price(original, number_surface)
         return None
 
     if "amount" in names and "quantity" in names:
@@ -488,6 +599,7 @@ def _scope_cue(cue: str) -> str:
         normalized in _UNIT_CUES
         or normalized.startswith("for each")
         or normalized.startswith("each")
+        or normalized.startswith("per ")
         or normalized.endswith("unit price")
         or normalized.endswith("unit cost")
     ):

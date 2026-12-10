@@ -446,9 +446,11 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
         value = _parse_number(match.group(1))
         if value is None or abs(value) > MAX_QUANTITY:
             continue
+        before = text[max(0, match.start() - 24) : match.start()]
+        if match.group(1).lower() == "one" and re.search(r"\beach\s*$", before, re.IGNORECASE):
+            continue
         evidence.numbers.append(value)
         after = text[match.end() : match.end() + 32]
-        before = text[max(0, match.start() - 24) : match.start()]
         full_before = text[: match.start()]
         chained_money = False
         if last_money_end is not None:
@@ -548,6 +550,22 @@ def _is_money(
             is not None
         ):
             return True
+    if (
+        not has_prior_money
+        and re.search(
+            r"\b(?:(?<!as\s)per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)[A-Za-z]+|"
+            r"each(?:\s+one)?|apiece|in\s+total|all\s+together|altogether|total|"
+            r"for\s+all\s+of\s+them|for\s+both\s+of\s+them)"
+            r"(?:\s+(?:is|was|of))?\s*$",
+            before,
+            re.IGNORECASE,
+        )
+        and (
+            not re.match(r"\s+[A-Za-z]", after)
+            or re.match(rf"\s+{CURRENCY_RE.pattern}", after, re.IGNORECASE) is not None
+        )
+    ):
+        return True
     if (
         re.search(r"\b(?:was|were|is)\s*$", before, re.IGNORECASE)
         and re.search(r"\b(?:cost|price|total|amount)\b", full_before or before, re.IGNORECASE)
@@ -677,7 +695,8 @@ def _extract_speech(text: str, evidence: Evidence) -> None:
     elif re.search(r"\bon\s+credit\b", text, re.IGNORECASE):
         evidence.speech = "customer_debt"
     elif re.search(
-        r"\b(?:bought|buy|buying|purchased|purchase)\b.+\bfrom\s+(?:me|us)\b",
+        r"\b(?:bought|buy|buying|purchased|purchase)\b.+\bfrom\s+(?:me|us)\b|"
+        r"\b(?:customer|client|buyer|lady|man|woman)\s+(?:bought|purchased)\b",
         text,
         re.IGNORECASE,
     ):
@@ -755,6 +774,13 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
         and evidence.money is not None
         and not evidence.vague_quantity
         and _CASH_TRANSFER_FOR_RE.search(text) is not None
+    ):
+        evidence.amount_scope = "total"
+    elif (
+        evidence.quantity is not None
+        and evidence.quantity == 1
+        and evidence.money is not None
+        and not evidence.vague_quantity
     ):
         evidence.amount_scope = "total"
     elif (

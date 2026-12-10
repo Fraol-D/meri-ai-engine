@@ -50,10 +50,33 @@ def test_interpret_ambiguous_sale_over_http() -> None:
 
 def test_interpret_context_continues_a_clarification() -> None:
     client = TestClient(create_app(provider=None))
-    response = client.post(
+    bare = client.post(
         "/interpret",
         json={
             "text": "1000 birr",
+            "language": "en",
+            "context": {
+                "original_text": "I sold five shirts",
+                "previous_result": {
+                    "type": "clarification",
+                    "missing_fields": ["amount"],
+                    "question": "How much was the sale?",
+                },
+            },
+        },
+    )
+    assert bare.status_code == 200
+    assert bare.json() == {
+        "type": "clarification",
+        "question": "Is 1000 birr the total for all five shirts, or 1000 birr per shirt?",
+        "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
+    }
+
+    response = client.post(
+        "/interpret",
+        json={
+            "text": "1000 birr total",
             "language": "en",
             "context": {
                 "original_text": "I sold five shirts",

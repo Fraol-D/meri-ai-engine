@@ -580,12 +580,28 @@ def test_amount_answer_continues_the_original_sale() -> None:
         def interpret(self, text: str, language: str) -> Draft:
             raise AssertionError(text)
 
-    payload = _data(
+    bare = _data(
         _frontend_continuation(
             "I sold five shirts",
             "How much was the sale?",
             ["amount"],
             "1000 birr",
+        ),
+        Boom(),
+    )
+    assert bare == {
+        "type": "clarification",
+        "question": "Is 1000 birr the total for all five shirts, or 1000 birr per shirt?",
+        "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
+    }
+
+    payload = _data(
+        _frontend_continuation(
+            "I sold five shirts",
+            "How much was the sale?",
+            ["amount"],
+            "1000 birr total",
         ),
         Boom(),
     )
