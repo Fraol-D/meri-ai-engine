@@ -297,13 +297,17 @@ def _compose_single(
     ):
         answer_ev = analyze(phrase)
         if answer_ev.money_surface is not None:
-            return _ComposeResult(_replace_money_preserving_scope(original, answer_ev.money_surface))
+            return _ComposeResult(
+                _replace_money_preserving_scope(original, answer_ev.money_surface)
+            )
     return _ComposeResult(_attach_price(original, phrase))
 
 
 def _split_answer_parts(answer: str) -> list[str]:
     """Split accumulated multi-turn clarification answers into ordered parts."""
-    raw_parts = [part.strip() for part in _ANSWER_PART_SPLIT_RE.split(answer.strip()) if part.strip()]
+    raw_parts = [
+        part.strip() for part in _ANSWER_PART_SPLIT_RE.split(answer.strip()) if part.strip()
+    ]
     if len(raw_parts) == 1:
         comma_parts = [part.strip() for part in re.split(r",\s+", raw_parts[0]) if part.strip()]
         if len(comma_parts) == 2 and _is_number_and_scope_pair(comma_parts[0], comma_parts[1]):

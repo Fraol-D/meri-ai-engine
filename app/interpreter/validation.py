@@ -109,7 +109,10 @@ def targeted_unknown_clarification(evidence: Evidence) -> ClarificationResult:
     if qty and item:
         return ClarificationResult(
             type="clarification",
-            question=f"Did you sell, buy, or adjust {qty} {item}? Please include the action and amount.",
+            question=(
+                f"Did you sell, buy, or adjust {qty} {item}? "
+                "Please include the action and amount."
+            ),
             missing_fields=["intent"],
         )
 

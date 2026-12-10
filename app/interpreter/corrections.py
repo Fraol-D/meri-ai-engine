@@ -19,12 +19,12 @@ from app.interpreter.normalization import (
     normalize_currency,
 )
 from app.interpreter.rules import (
+    _OMITTED_DATE_RE,
     CURRENCY_RE,
     NUMBER_RE,
     RELATIVE_DATE_RE,
     TOTAL_RE,
     UNIT_CUE_RE,
-    _OMITTED_DATE_RE,
     Evidence,
     _is_money,
     _parse_number,

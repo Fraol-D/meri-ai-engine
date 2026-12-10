@@ -7,7 +7,6 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-
 from fastapi.testclient import TestClient
 
 from app.interpreter.raw import Draft
@@ -1047,7 +1046,10 @@ def test_field_correction_after_full_restatement() -> None:
         ["amount"],
         "No, I sold 20 shoes for 2000 ETB each. Actually, the quantity is 25.",
     )
-    raw = "I sold 30 shoes for 3000 ETB each. No, I sold 20 shoes for 2000 ETB each. Actually, the quantity is 25."
+    raw = (
+        "I sold 30 shoes for 3000 ETB each. No, I sold 20 shoes for 2000 ETB each. "
+        "Actually, the quantity is 25."
+    )
     answer_only = "No, I sold 20 shoes for 2000 ETB each. Actually, the quantity is 25."
     for body in (continuation, raw, answer_only):
         payload = _posted(body)
@@ -1073,7 +1075,10 @@ def test_full_restatement_after_field_correction() -> None:
         ["amount"],
         "No, the quantity is 25. Actually, I sold 20 shoes for 2000 ETB each.",
     )
-    raw = "I sold 30 shoes for 3000 ETB each. No, the quantity is 25. Actually, I sold 20 shoes for 2000 ETB each."
+    raw = (
+        "I sold 30 shoes for 3000 ETB each. No, the quantity is 25. "
+        "Actually, I sold 20 shoes for 2000 ETB each."
+    )
     answer_only = "No, the quantity is 25. Actually, I sold 20 shoes for 2000 ETB each."
     for body in (continuation, raw, answer_only):
         payload = _posted(body)
@@ -1099,7 +1104,10 @@ def test_price_correction_after_full_restatement() -> None:
         ["amount"],
         "No, I sold 20 shoes for 2000 ETB each. Actually, the price is 1500 ETB each.",
     )
-    raw = "I sold 30 shoes for 3000 ETB each. No, I sold 20 shoes for 2000 ETB each. Actually, the price is 1500 ETB each."
+    raw = (
+        "I sold 30 shoes for 3000 ETB each. No, I sold 20 shoes for 2000 ETB each. "
+        "Actually, the price is 1500 ETB each."
+    )
     answer_only = "No, I sold 20 shoes for 2000 ETB each. Actually, the price is 1500 ETB each."
     for body in (continuation, raw, answer_only):
         payload = _posted(body)
@@ -1155,7 +1163,7 @@ def test_ambiguous_bare_number_correction_asks_for_clarification(answer: str) ->
     ],
 )
 def test_unrelated_conversational_message_during_pending_clarification(aside: str) -> None:
-    """Issue 2 — unrelated conversational messages must not repeat the sale clarification or create an event."""
+    """Issue 2 — unrelated chatter must not repeat the sale clarification or create an event."""
     continuation = _frontend_continuation(
         "I sold 30 shoes today.",
         "How much was the sale?",
