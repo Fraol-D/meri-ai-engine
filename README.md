@@ -74,6 +74,8 @@ copy .env.example .env
 | `GEMINI_API_KEY` | No | empty | Gemini API key, used only on the server. Recognized English patterns work without it. |
 | `GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Model id for unrecognized phrasing. This default supports structured JSON on the free tier. |
 | `GEMINI_FALLBACK_MODEL` | No | empty | Optional fallback model id tried once if the primary model exhausts retries on transient errors. |
+| `GEMINI_VOICE_API_KEY` | No | falls back to `GEMINI_API_KEY` | Optional Gemini API key for `POST /transcribe`. Falls back to `GEMINI_API_KEY` when unset or blank. |
+| `GEMINI_VOICE_MODEL` | No | `GEMINI_MODEL` | Optional model id override for `POST /transcribe`. Defaults to `GEMINI_MODEL` when unset or blank. |
 | `GEMINI_TIMEOUT_SECONDS` | No | `30` | Provider timeout. |
 | `CORS_ORIGINS` | No | `http://localhost:3000,https://voice-first-business-assistant.vercel.app` | Comma-separated browser origins for CORS. No credentials. |
 
@@ -135,7 +137,34 @@ A follow-up to a clarification can include the original utterance in `context`. 
 | Provider returns an unusable payload after one retry | 502 |
 | Unexpected server error | 500 |
 
-Error bodies are `{"detail": "..."}`. They do not include provider payloads or credentials.
+Error bodies for `/interpret` are `{"detail": "..."}`. They do not include provider payloads or credentials.
+
+### Voice transcription (`POST /transcribe`)
+
+Fallback speech-to-text endpoint for short English audio clips when the frontend's primary voice widget is unavailable.
+
+- Content type: `multipart/form-data`
+- Required file field: `audio`
+- Optional form field: `duration_ms` (must be `> 0` and `<= 60000` when provided)
+- Allowed audio MIME types: `audio/webm`, `audio/ogg`, `audio/mp4`, `audio/mpeg`, `audio/wav`, `audio/x-wav` (codec parameters such as `audio/webm;codecs=opus` are stripped before validation)
+- Maximum upload size: 5 MB
+
+Example response (`200`):
+
+```json
+{"text": "I sold five shirts for 900 birr total."}
+```
+
+If there is no intelligible speech, returns `200` with `{"text": ""}`.
+
+#### `/transcribe` status codes
+
+| Situation | Status | Body |
+| --- | --- | --- |
+| Valid audio clip transcribed | 200 | `{"text": "..."}` |
+| Empty file, unsupported content type, or invalid `duration_ms` | 400 | `{"error": "invalid_audio"}` |
+| Audio clip larger than 5 MB | 413 | `{"error": "audio_too_large"}` |
+| Missing Gemini API key or provider failure after retries | 503 | `{"error": "transcription_unavailable"}` |
 
 ## Provider
 
@@ -167,7 +196,7 @@ utterance
 app/
   main.py                  # app factory
   config.py                # environment
-  api/routes.py            # GET /health, POST /interpret
+  api/routes.py            # GET /health, POST /interpret, POST /transcribe
   schemas/                 # public request and response models
   interpreter/             # rules, prompts, normalization, validation
   llm/                     # provider interface and Gemini client
