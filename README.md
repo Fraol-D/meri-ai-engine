@@ -73,6 +73,7 @@ copy .env.example .env
 | --- | --- | --- | --- |
 | `GEMINI_API_KEY` | No | empty | Gemini API key, used only on the server. Recognized English patterns work without it. |
 | `GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Model id for unrecognized phrasing. This default supports structured JSON on the free tier. |
+| `GEMINI_FALLBACK_MODEL` | No | empty | Optional fallback model id tried once if the primary model exhausts retries on transient errors. |
 | `GEMINI_TIMEOUT_SECONDS` | No | `30` | Provider timeout. |
 | `CORS_ORIGINS` | No | `http://localhost:3000,https://voice-first-business-assistant.vercel.app` | Comma-separated browser origins for CORS. No credentials. |
 

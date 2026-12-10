@@ -27,6 +27,7 @@ class GeminiProvider:
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         timeout_seconds: float = 30.0,
+        fallback_model: str | None = None,
         client: ChatClient | None = None,
     ) -> None:
         if not api_key.strip():
@@ -35,6 +36,7 @@ class GeminiProvider:
             api_key=api_key,
             model=model,
             timeout_seconds=timeout_seconds,
+            fallback_model=fallback_model,
         )
 
     def interpret(self, text: str, language: str) -> Draft:

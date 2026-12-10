@@ -20,6 +20,7 @@ def build_provider(settings: Settings) -> LLMProvider | None:
         api_key=settings.gemini_api_key,
         model=settings.gemini_model,
         timeout_seconds=settings.gemini_timeout_seconds,
+        fallback_model=settings.gemini_fallback_model,
     )
 
 

@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import random
 import re
-from typing import Protocol
+import time
+from collections.abc import Callable, Sequence
+from typing import Any, Protocol
 
+import httpx
 from pydantic import ValidationError
 
 from app.interpreter.raw import LLMRaw
@@ -13,6 +18,13 @@ from app.llm.errors import ProviderBadResponse, ProviderUnavailable
 
 logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_API_KEY_PARAM_RE = re.compile(r"(?i)([?&](?:api_?key|key)=)[^&\s\"']+")
+
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
+DEFAULT_JITTER_SECONDS = 0.1
+DEFAULT_TOTAL_BUDGET_SECONDS = 8.0
+_MAX_LOG_MESSAGE_CHARS = 200
 
 
 class ChatClient(Protocol):
@@ -23,52 +35,379 @@ class ChatClient(Protocol):
 class GeminiChatClient:
     """Google Gemini structured-output client. The default model is gemini-3.1-flash-lite."""
 
-    def __init__(self, api_key: str, model: str, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        timeout_seconds: float,
+        *,
+        fallback_model: str | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        backoff_seconds: Sequence[float] = DEFAULT_BACKOFF_SECONDS,
+        jitter_seconds: float = DEFAULT_JITTER_SECONDS,
+        total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
+        sleep: Callable[[float], None] | None = None,
+        monotonic: Callable[[], float] | None = None,
+        client_factory: Callable[[float], Any] | None = None,
+    ) -> None:
         if not api_key.strip():
             raise ValueError("GEMINI_API_KEY is not set.")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive.")
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative.")
+        if total_budget_seconds <= 0:
+            raise ValueError("total_budget_seconds must be positive.")
+        if jitter_seconds < 0:
+            raise ValueError("jitter_seconds must be non-negative.")
+
         self._api_key = api_key
         self._model = model
-        self._timeout = timeout_seconds
+        cleaned_fallback = (fallback_model or "").strip() or None
+        self._fallback_model = cleaned_fallback if cleaned_fallback != model else None
+        self._timeout = float(timeout_seconds)
+        self._max_retries = max_retries
+        self._backoff_seconds = tuple(float(delay) for delay in backoff_seconds)
+        self._jitter_seconds = float(jitter_seconds)
+        self._total_budget_seconds = float(total_budget_seconds)
+        self._sleep_fn = sleep
+        self._monotonic_fn = monotonic
+        self._client_factory = client_factory
 
     def complete(self, messages: list[dict[str, str]]) -> LLMRaw:
-        try:
-            content = self._generate(messages)
-        except ProviderBadResponse:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Gemini request failed: %s", type(exc).__name__)
-            raise ProviderUnavailable() from None
-        return _parse_raw(content)
+        start = self._monotonic()
+        deadline = start + self._total_budget_seconds
+        total_primary_attempts = 1 + self._max_retries
+        sdk_client: Any = None
+        if self._uses_default_generate():
+            initial_timeout = min(self._timeout, self._total_budget_seconds)
+            sdk_client = self._create_sdk_client(initial_timeout)
 
-    def _generate(self, messages: list[dict[str, str]]) -> str:
         try:
-            from google import genai
+            exhausted_transient = False
+            for attempt in range(1, total_primary_attempts + 1):
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    logger.error(
+                        "Gemini retry budget exhausted: model=%s attempt=%d budget=%.2fs",
+                        self._model,
+                        attempt,
+                        self._total_budget_seconds,
+                    )
+                    exhausted_transient = True
+                    break
+
+                attempt_timeout = min(self._timeout, remaining)
+                try:
+                    content = self._invoke_generate(
+                        messages,
+                        model=self._model,
+                        timeout_seconds=attempt_timeout,
+                        client=sdk_client,
+                    )
+                except ProviderBadResponse:
+                    logger.warning(
+                        "Gemini returned an invalid response: model=%s attempt=%d",
+                        self._model,
+                        attempt,
+                    )
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    transient = _is_transient_error(exc)
+                    has_more_primary = attempt < total_primary_attempts
+                    delay = (
+                        self._retry_delay(attempt - 1) if (transient and has_more_primary) else 0.0
+                    )
+                    rem_after_err = deadline - self._monotonic()
+                    can_retry = (
+                        transient
+                        and has_more_primary
+                        and rem_after_err > 0
+                        and (delay <= 0 or rem_after_err > delay)
+                    )
+                    will_try_fallback = (
+                        transient
+                        and not can_retry
+                        and self._fallback_model is not None
+                        and rem_after_err > 0
+                    )
+                    self._log_failure(
+                        exc,
+                        model=self._model,
+                        attempt=attempt,
+                        will_continue=can_retry or will_try_fallback,
+                    )
+                    if not transient:
+                        raise ProviderUnavailable() from None
+                    if can_retry:
+                        if delay > 0:
+                            self._sleep(delay)
+                        continue
+                    exhausted_transient = True
+                    break
+
+                logger.info(
+                    "Gemini request succeeded: model=%s attempt=%d fallback=false",
+                    self._model,
+                    attempt,
+                )
+                return _parse_raw(content)
+
+            if exhausted_transient and self._fallback_model is not None:
+                remaining = deadline - self._monotonic()
+                if remaining > 0:
+                    attempt_timeout = min(self._timeout, remaining)
+                    fallback_attempt = total_primary_attempts + 1
+                    logger.info(
+                        "Trying Gemini fallback model: primary=%s fallback=%s timeout=%.2fs",
+                        self._model,
+                        self._fallback_model,
+                        attempt_timeout,
+                    )
+                    try:
+                        content = self._invoke_generate(
+                            messages,
+                            model=self._fallback_model,
+                            timeout_seconds=attempt_timeout,
+                            client=sdk_client,
+                        )
+                    except ProviderBadResponse:
+                        logger.warning(
+                            "Gemini fallback returned an invalid response: model=%s attempt=%d",
+                            self._fallback_model,
+                            fallback_attempt,
+                        )
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self._log_failure(
+                            exc,
+                            model=self._fallback_model,
+                            attempt=fallback_attempt,
+                            will_continue=False,
+                        )
+                        raise ProviderUnavailable() from None
+
+                    logger.info(
+                        "Gemini request succeeded: model=%s attempt=%d fallback=true",
+                        self._fallback_model,
+                        fallback_attempt,
+                    )
+                    return _parse_raw(content)
+
+            raise ProviderUnavailable() from None
+        finally:
+            if sdk_client is not None:
+                close = getattr(sdk_client, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _generate(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        client: Any = None,
+    ) -> str:
+        try:
             from google.genai import types
         except Exception as exc:  # noqa: BLE001
             logger.error("Gemini SDK import failed: %s", type(exc).__name__)
             raise ProviderUnavailable() from None
 
-        system_text = next(item["content"] for item in messages if item["role"] == "system")
-        user_text = next(item["content"] for item in messages if item["role"] == "user")
-        timeout_ms = int(self._timeout * 1000)
-        client = genai.Client(
-            api_key=self._api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
+        effective_model = model or self._model
+        effective_timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        timeout_ms = max(1, int(effective_timeout * 1000))
+        sdk_client = client if client is not None else self._create_sdk_client(effective_timeout)
+
+        system_text = next(
+            (item["content"] for item in messages if item["role"] == "system"),
+            None,
         )
-        response = client.models.generate_content(
-            model=self._model,
+        user_text = next(item["content"] for item in messages if item["role"] == "user")
+        response = sdk_client.models.generate_content(
+            model=effective_model,
             contents=user_text,
             config=types.GenerateContentConfig(
                 system_instruction=system_text,
                 temperature=0,
                 response_mime_type="application/json",
                 response_json_schema=LLMRaw.model_json_schema(),
+                http_options=types.HttpOptions(timeout=timeout_ms),
             ),
         )
         content = response.text
         if not content or not content.strip():
             raise ProviderBadResponse()
         return content
+
+    def _create_sdk_client(self, timeout_seconds: float) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory(timeout_seconds)
+        try:
+            from google import genai
+            from google.genai import types
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Gemini SDK import failed: %s", type(exc).__name__)
+            raise ProviderUnavailable() from None
+        timeout_ms = max(1, int(timeout_seconds * 1000))
+        return genai.Client(
+            api_key=self._api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+
+    def _uses_default_generate(self) -> bool:
+        return getattr(self._generate, "__func__", self._generate) is _DEFAULT_GENERATE
+
+    def _invoke_generate(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        timeout_seconds: float,
+        client: Any,
+    ) -> str:
+        if self._uses_default_generate():
+            return self._generate(
+                messages,
+                model=model,
+                timeout_seconds=timeout_seconds,
+                client=client,
+            )
+        params = inspect.signature(self._generate).parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_var_kw or "model" in params:
+            kwargs["model"] = model
+        if has_var_kw or "timeout_seconds" in params:
+            kwargs["timeout_seconds"] = timeout_seconds
+        if has_var_kw or "client" in params:
+            kwargs["client"] = client
+        return self._generate(messages, **kwargs)
+
+    def _retry_delay(self, retry_index: int) -> float:
+        if not self._backoff_seconds:
+            return 0.0
+        base = (
+            self._backoff_seconds[retry_index]
+            if retry_index < len(self._backoff_seconds)
+            else self._backoff_seconds[-1]
+        )
+        if base <= 0:
+            return 0.0
+        jitter = random.uniform(0.0, self._jitter_seconds) if self._jitter_seconds > 0 else 0.0
+        return base + jitter
+
+    def _sleep(self, seconds: float) -> None:
+        if self._sleep_fn is not None:
+            self._sleep_fn(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _monotonic(self) -> float:
+        if self._monotonic_fn is not None:
+            return self._monotonic_fn()
+        return time.monotonic()
+
+    def _log_failure(
+        self,
+        exc: Exception,
+        *,
+        model: str,
+        attempt: int,
+        will_continue: bool,
+    ) -> None:
+        log_fn = logger.warning if will_continue else logger.error
+        log_fn(
+            "Gemini request failed: model=%s attempt=%d error=%s status=%s message=%s",
+            model,
+            attempt,
+            type(exc).__name__,
+            _format_status(exc),
+            _sanitize_message(exc, self._api_key),
+        )
+
+
+_DEFAULT_GENERATE = GeminiChatClient._generate
+
+
+def _extract_status_code(exc: Exception) -> int | None:
+    for attr in ("code", "status_code", "status"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    response = getattr(exc, "response", None)
+    if response is not None:
+        value = getattr(response, "status_code", None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _format_status(exc: Exception) -> str:
+    code = _extract_status_code(exc)
+    status_text = getattr(exc, "status", None)
+    clean_text = status_text.strip() if isinstance(status_text, str) and status_text.strip() else ""
+    if code is not None and clean_text:
+        return f"{code} ({clean_text})"
+    if code is not None:
+        return str(code)
+    if clean_text:
+        return clean_text
+    return "none"
+
+
+def _sanitize_message(exc: Exception, api_key: str) -> str:
+    raw = getattr(exc, "message", None)
+    text = raw if isinstance(raw, str) and raw.strip() else str(exc)
+    text = " ".join(text.split())
+    if api_key:
+        text = text.replace(api_key, "[REDACTED]")
+    text = _API_KEY_PARAM_RE.sub(r"\1[REDACTED]", text)
+    if len(text) > _MAX_LOG_MESSAGE_CHARS:
+        text = text[: _MAX_LOG_MESSAGE_CHARS - 3] + "..."
+    return text or "(no message)"
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, (ProviderBadResponse, ProviderUnavailable, ValidationError, ValueError)):
+        return False
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        return code == 429 or 500 <= code < 600
+
+    try:
+        from google.genai import errors as genai_errors
+    except Exception:  # noqa: BLE001
+        genai_errors = None
+
+    if genai_errors is not None:
+        if isinstance(exc, genai_errors.ServerError):
+            return True
+        if isinstance(exc, genai_errors.ClientError):
+            return _extract_status_code(exc) == 429
+        if isinstance(exc, genai_errors.APIError):
+            code = _extract_status_code(exc)
+            return code == 429 or (code is not None and 500 <= code < 600)
+
+    code = _extract_status_code(exc)
+    if code is not None:
+        return code == 429 or 500 <= code < 600
+    return False
 
 
 def _parse_raw(content: str) -> LLMRaw:
