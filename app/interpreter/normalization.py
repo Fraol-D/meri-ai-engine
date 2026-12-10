@@ -11,6 +11,7 @@ MAX_QUANTITY = Decimal("1000000000")
 
 _CURRENCY = {
     "birr": "ETB",
+    "br": "ETB",
     "etb": "ETB",
     "ethiopian birr": "ETB",
     "usd": "USD",

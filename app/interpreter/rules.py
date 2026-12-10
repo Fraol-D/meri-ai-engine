@@ -52,7 +52,7 @@ NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 CURRENCY_RE = re.compile(
-    r"\b(ethiopian\s+birr|birr|etb|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)\b",
+    r"\b(ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)\b",
     re.IGNORECASE,
 )
 # "per" is a unit price only in "<price> per <item>". "as per the receipt" is not.
@@ -62,7 +62,11 @@ UNIT_CUE_RE = re.compile(
     r"(?<!as\s)per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)\w+)\b",
     re.IGNORECASE,
 )
-TOTAL_RE = re.compile(r"\b(in total|altogether|total)\b", re.IGNORECASE)
+TOTAL_RE = re.compile(
+    r"\b(in\s+total|all\s+together|altogether|for\s+all(?:\s+of\s+them)?|"
+    r"for\s+both(?:\s+of\s+them)?|total)\b",
+    re.IGNORECASE,
+)
 _RELATIVE_COUNT = (
     r"(?:a\s+few|couple\s+of|several|an|a|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
@@ -120,7 +124,8 @@ _TRAILING_SCOPE_ANSWER_RE = re.compile(
     r"(?:^|[.!?]\s+)(?:(?:okay|ok|yes|yeah|sure|alright)[,!:\s]+)*"
     r"(?:(?:it(?:'s|\s+is)|that(?:'s|\s+is))\s+)?"
     r"(?P<answer>each(?:\s+one)?|apiece|a\s+piece|(?:the\s+|a\s+)?unit\s+price|"
-    r"per\s+[a-z]+|(?:the\s+)?total(?:\s+amount|\s+price)?|in\s+total|altogether)\s*[.!?]*$",
+    r"per\s+[a-z]+|(?:the\s+)?total(?:\s+amount|\s+price)?|in\s+total|all\s+together|"
+    r"altogether|for\s+all(?:\s+of\s+them)?|for\s+both(?:\s+of\s+them)?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 VAGUE_ITEMS = {"something", "anything", "stuff", "things", "thing", "whatever"}
@@ -148,6 +153,28 @@ STOP_NAMES = {
     "store",
     "shop",
 }
+_SUBJECT_STOP_NAMES = STOP_NAMES | {
+    "i",
+    "we",
+    "customer",
+    "client",
+    "lady",
+    "man",
+    "woman",
+    "buyer",
+    "person",
+    "guy",
+}
+_PAIR_PREFIX_RE = re.compile(r"^pairs?\s+of\s+", re.IGNORECASE)
+_CASH_TRANSFER_FOR_RE = re.compile(
+    r"\b(?:(?:paid|gave)\s+(?:me|us)|"
+    r"(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid|"
+    r"got|received)\s+"
+    r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp))?"
+    r"\s+for\s+(?P<body>.+)$",
+    re.IGNORECASE,
+)
 _LEAD_RE = re.compile(
     rf"^(?P<lead>a few|a lot of|lots of|some|many|several|an|a|{_NUMBER_WORDS}|"
     r"\d[\d,]*(?:\.\d+)?)\s+(?P<rest>.+)$",
@@ -156,10 +183,11 @@ _LEAD_RE = re.compile(
 _ITEM_SPLIT_RE = re.compile(
     r"\s+\b(?:"
     r"for|at|to|from|on|"
+    r"and\s+(?:paid|gave|got|spent|cost|he|she|they)\b|"
     r"with\s+(?:a\s+)?(?:unit\s+)?price\b|with\s+(?:a\s+)?cost\b|"
     r"priced\s+at|costing|"
     r"was|were|is|are|cost|costs|"
-    r"each|apiece|a\s+piece|unit\s+price|per|total|in\s+total|altogether|"
+    r"each|apiece|a\s+piece|unit\s+price|per|total|in\s+total|all\s+together|altogether|"
     r"yesterday|today|tomorrow|tonight|earlier|"
     rf"(?:this|last|next)\s+(?:{_WEEKDAY}|week|month|year|morning|afternoon|evening|night)|"
     r"the\s+other\s+day|"
@@ -177,8 +205,8 @@ _PURCHASE_COST_OF_RE = re.compile(
 )
 _BUSINESS_TOPIC_RE = re.compile(
     r"\b(?:sold|sell|selling|sale|sales|bought|buy|buying|purchased|purchase|purchases|"
-    r"spent|spend|spending|expense|expenses|paid|pay|cost|costs|price|birr|etb|usd|dollars?|"
-    r"owe|owes|owed|debt|debts|inventory|stock|profit|profits|revenue|margin|"
+    r"spent|spend|spending|expense|expenses|paid|pay|cost|costs|price|birr|br|etb|usd|dollars?|"
+    r"owe|owes|owed|debt|debts|credit|inventory|stock|profit|profits|revenue|margin|"
     r"lost|damaged|stolen|stole|spoiled|spoil|spoilage|removed|remove|broke|broken|found)\b",
     re.IGNORECASE,
 )
@@ -252,7 +280,10 @@ class Evidence:
     vague_item: bool = False
     numbers: list[Decimal] = field(default_factory=list)
     money_values: list[Decimal] = field(default_factory=list)
+    money_surfaces: list[str] = field(default_factory=list)
     quantity_values: list[Decimal] = field(default_factory=list)
+    conflicting_amounts: bool = False
+    partial_item: str | None = None
 
 
 def is_chitchat(text: str) -> bool:
@@ -348,6 +379,8 @@ def analyze(text: str) -> Evidence:
         _extract_expense(working, evidence)
     elif evidence.speech in {"sale", "purchase"}:
         _extract_trade(working, evidence)
+    elif evidence.speech == "unknown":
+        _extract_partial_item(masked, evidence)
     return evidence
 
 
@@ -407,6 +440,8 @@ def _extract_currency(text: str, evidence: Evidence) -> None:
 def _extract_numbers(text: str, evidence: Evidence) -> None:
     quantity: tuple[Decimal, str] | None = None
     money: tuple[Decimal, str, str] | None = None
+    last_money_end: int | None = None
+    seen_money = False
     for match in NUMBER_RE.finditer(text):
         value = _parse_number(match.group(1))
         if value is None or abs(value) > MAX_QUANTITY:
@@ -415,8 +450,22 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
         after = text[match.end() : match.end() + 32]
         before = text[max(0, match.start() - 24) : match.start()]
         full_before = text[: match.start()]
-        if _is_money(before, after, full_before):
+        chained_money = False
+        if last_money_end is not None:
+            gap = text[last_money_end : match.start()]
+            chained_money = (
+                re.fullmatch(
+                    rf"\s*(?:{CURRENCY_RE.pattern}\s+)?(?:and|or)\s+",
+                    gap,
+                    re.IGNORECASE,
+                )
+                is not None
+            )
+        if chained_money or _is_money(before, after, full_before, has_prior_money=seen_money):
             evidence.money_values.append(value)
+            evidence.money_surfaces.append(match.group(1))
+            seen_money = True
+            last_money_end = match.end()
             if money is None:
                 money = (value, match.group(1), after)
             continue
@@ -431,9 +480,17 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
         evidence.money = money[0]
         evidence.money_surface = money[1]
         _note_unknown_currency(money[2], evidence)
+    if len(set(evidence.money_values)) > 1:
+        evidence.conflicting_amounts = True
 
 
-def _is_money(before: str, after: str, full_before: str = "") -> bool:
+def _is_money(
+    before: str,
+    after: str,
+    full_before: str = "",
+    *,
+    has_prior_money: bool = False,
+) -> bool:
     if re.match(rf"\s+{CURRENCY_RE.pattern}", after, re.IGNORECASE):
         return True
     if CURRENCY_RE.match(after.strip()):
@@ -441,7 +498,8 @@ def _is_money(before: str, after: str, full_before: str = "") -> bool:
     if (
         re.match(
             r"\s+(?:each(?:\s+one)?|apiece|a\s+piece\b(?!\s+of\b)|unit\s+price|"
-            r"total(?:\s+(?:amount|price|cost))?|in\s+total|altogether|"
+            r"total(?:\s+(?:amount|price|cost))?|in\s+total|all\s+together|altogether|"
+            r"for\s+all(?:\s+of\s+them)?|for\s+both(?:\s+of\s+them)?|"
             r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)[A-Za-z]+)\b",
             after,
             re.IGNORECASE,
@@ -459,12 +517,37 @@ def _is_money(before: str, after: str, full_before: str = "") -> bool:
         return True
     if re.search(r"\b(for|at)\s*$", before, re.IGNORECASE):
         if (
-            re.search(r"\bcost\s+for\s*$", before, re.IGNORECASE)
+            (has_prior_money or re.search(r"\bcost\s+for\s*$", before, re.IGNORECASE))
             and re.match(r"\s+[A-Za-z]", after)
-            and not re.match(r"\s+(?:each|apiece|total|in\s+total|altogether|per)\b", after, re.IGNORECASE)
+            and not re.match(
+                r"\s+(?:each(?:\s+one)?|apiece|a\s+piece\b|unit\s+price|per\b|"
+                r"total|in\s+total|all\s+together|altogether|for\s+all|for\s+both|"
+                r"yesterday|today|tomorrow|tonight|earlier|this|last|next|"
+                r"on|in|from|to|and|or|as|with)\b",
+                after,
+                re.IGNORECASE,
+            )
         ):
             return False
         return True
+    if re.search(
+        r"\b(?:paid|pay|spent|spend|spending|got|received|"
+        r"gave\s+(?:me|us)|paid\s+(?:me|us)|owe|owes|owed)\s*$",
+        before,
+        re.IGNORECASE,
+    ):
+        if (
+            not re.match(r"\s+[A-Za-z]", after)
+            or re.match(
+                r"\s+(?:for|on|and|or|to|in|total|in\s+total|all\s+together|altogether|"
+                r"for\s+all|for\s+both|each|apiece|per|unit\s+price|"
+                r"today|tonight|yesterday|tomorrow|earlier|this|last|next)\b",
+                after,
+                re.IGNORECASE,
+            )
+            is not None
+        ):
+            return True
     if (
         re.search(r"\b(?:was|were|is)\s*$", before, re.IGNORECASE)
         and re.search(r"\b(?:cost|price|total|amount)\b", full_before or before, re.IGNORECASE)
@@ -472,7 +555,8 @@ def _is_money(before: str, after: str, full_before: str = "") -> bool:
         and (
             not re.match(r"\s+[A-Za-z]", after)
             or re.match(
-                r"\s+(?:each|apiece|total|in\s+total|altogether|per|unit\s+price)\b",
+                r"\s+(?:each|apiece|total|in\s+total|all\s+together|altogether|"
+                r"for\s+all|for\s+both|per|unit\s+price)\b",
                 after,
                 re.IGNORECASE,
             )
@@ -503,7 +587,17 @@ def _note_unknown_currency(after: str, evidence: Evidence) -> None:
         "to",
         "from",
         "and",
+        "or",
         "the",
+        "all",
+        "both",
+        "together",
+        "altogether",
+        "credit",
+        "today",
+        "tonight",
+        "yesterday",
+        "tomorrow",
     }:
         return
     if normalize_currency(word) is None:
@@ -580,12 +674,44 @@ def _extract_speech(text: str, evidence: Evidence) -> None:
         evidence.speech = "customer_debt"
     elif inventory_polarity(text) is not None:
         evidence.speech = "inventory_adjustment"
+    elif re.search(r"\bon\s+credit\b", text, re.IGNORECASE):
+        evidence.speech = "customer_debt"
+    elif re.search(
+        r"\b(?:bought|buy|buying|purchased|purchase)\b.+\bfrom\s+(?:me|us)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        evidence.speech = "sale"
+    elif re.search(
+        r"\b(?:paid|gave)\s+(?:me|us)\b|"
+        r"\b(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid\b",
+        text,
+        re.IGNORECASE,
+    ):
+        evidence.speech = "sale"
+    elif re.search(r"\b(?:customer|buyer)\s+took\b", text, re.IGNORECASE) or (
+        re.search(r"\btook\b", text, re.IGNORECASE)
+        and (
+            evidence.money is not None
+            or evidence.quantity is not None
+            or re.search(r"\bpaid\b", text, re.IGNORECASE) is not None
+        )
+    ):
+        evidence.speech = "sale"
+    elif (
+        re.search(r"\b(?:got|received)\b", text, re.IGNORECASE)
+        and evidence.money is not None
+        and re.search(r"\bfor\b", text, re.IGNORECASE)
+    ):
+        evidence.speech = "sale"
     elif re.search(r"\b(spent|spend|spending|expense)\b", text, re.IGNORECASE):
         evidence.speech = "expense"
     elif re.search(r"\b(bought|buy|buying|purchased|purchase)\b", text, re.IGNORECASE):
         evidence.speech = "purchase"
     elif re.search(r"\b(sold|sell|selling|sale)\b", text, re.IGNORECASE):
         evidence.speech = "sale"
+    elif re.search(r"\b(paid|pay)\b", text, re.IGNORECASE):
+        evidence.speech = "expense"
     else:
         evidence.speech = "unknown"
 
@@ -608,11 +734,13 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
     scoped = _scope_text(text)
     has_each = UNIT_CUE_RE.search(scoped) is not None
     has_total = TOTAL_RE.search(scoped) is not None
-    trade = evidence.speech in {"sale", "purchase", "unknown"}
-    if evidence.speech in {"expense", "customer_debt", "inventory_adjustment", "query"}:
-        evidence.amount_scope = "absent"
-        return
-    if not trade:
+    debt_with_qty = (
+        evidence.speech == "customer_debt"
+        and evidence.quantity is not None
+        and evidence.money is not None
+    )
+    trade = evidence.speech in {"sale", "purchase", "unknown"} or debt_with_qty
+    if evidence.speech in {"expense", "inventory_adjustment", "query"} or not trade:
         evidence.amount_scope = "absent"
         return
     if has_each and has_total:
@@ -620,6 +748,14 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
     elif has_each:
         evidence.amount_scope = "unit"
     elif has_total:
+        evidence.amount_scope = "total"
+    elif (
+        evidence.speech == "sale"
+        and evidence.quantity is not None
+        and evidence.money is not None
+        and not evidence.vague_quantity
+        and _CASH_TRANSFER_FOR_RE.search(text) is not None
+    ):
         evidence.amount_scope = "total"
     elif (
         evidence.quantity is not None
@@ -632,7 +768,7 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
 
 
 def _extract_trade(text: str, evidence: Evidence) -> None:
-    verbs = "sold|sell|selling|sale|bought|buy|buying|purchased|purchase"
+    verbs = "sold|sell|selling|sale|took|bought|buy|buying|purchased|purchase"
     if evidence.speech == "purchase":
         cost_match = _PURCHASE_COST_OF_RE.search(text)
         if cost_match is not None:
@@ -640,11 +776,15 @@ def _extract_trade(text: str, evidence: Evidence) -> None:
         else:
             item, vague_item = _item_after(text, verbs)
     else:
-        item, vague_item = _item_after(text, verbs)
+        cash_match = _CASH_TRANSFER_FOR_RE.search(text)
+        if cash_match is not None:
+            item, vague_item = _item_from_body(cash_match.group("body"))
+        else:
+            item, vague_item = _item_after(text, verbs)
     evidence.item = item
     evidence.vague_item = vague_item or evidence.vague_item
     if evidence.speech == "sale":
-        evidence.customer = _named_party(text, "to")
+        evidence.customer = _named_party(text, "to") or _subject_customer(text)
     else:
         evidence.supplier = _named_party(text, "from")
 
@@ -678,10 +818,32 @@ def _extract_inventory(text: str, evidence: Evidence) -> None:
 
 
 def _extract_expense(text: str, evidence: Evidence) -> None:
+    if evidence.money is None and len(evidence.numbers) == 1:
+        evidence.money = evidence.numbers[0]
     match = re.search(r"\b(?:on|for)\s+(.+)$", text, re.IGNORECASE)
-    if match is None:
+    raw: str | None = match.group(1) if match is not None else None
+    if raw is None:
+        paid_match = re.search(
+            r"\b(?:paid|pay)\s+(?:the\s+|my\s+|our\s+)?(?P<body>.+)$",
+            text,
+            re.IGNORECASE,
+        )
+        if paid_match is not None:
+            candidate = paid_match.group("body")
+            before_num = re.split(r"\s+\d[\d,]*(?:\.\d+)?\b", candidate, maxsplit=1)[0]
+            if before_num and not re.match(r"^\d[\d,]*(?:\.\d+)?\b", before_num.strip()):
+                raw = before_num
+            else:
+                after_num = re.sub(
+                    rf"^\s*{NUMBER_RE.pattern}(?:\s+{CURRENCY_RE.pattern})?\s*",
+                    "",
+                    candidate,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                raw = after_num
+    if raw is None:
         return
-    raw = match.group(1)
     # Strip trailing price attached via bare-number continuation (e.g. "rent for 70,000").
     raw = re.split(
         r"\s+\b(?:for|at)\s+\d[\d,]*(?:\.\d+)?\b",
@@ -710,6 +872,46 @@ def _extract_debt(text: str, evidence: Evidence) -> None:
     elif owes is not None and owes.group(1).lower() not in STOP_NAMES | {"i"}:
         evidence.customer = owes.group(1)
         evidence.direction = None
+    elif re.search(r"\bon\s+credit\b", text, re.IGNORECASE):
+        if re.match(r"^\s*(?:i|we)\b", text, re.IGNORECASE):
+            evidence.direction = "owed_by_business"
+            evidence.customer = _named_party(text, "from")
+        else:
+            evidence.direction = "owed_to_business"
+            evidence.customer = _subject_customer(text)
+        item, vague_item = _item_after(text, "took|bought|purchased|got")
+        evidence.item = item
+        evidence.vague_item = vague_item or evidence.vague_item
+
+
+def _extract_partial_item(text: str, evidence: Evidence) -> None:
+    """Extract a tentative item name after a quantity for targeted clarification."""
+    if evidence.quantity_surface is None:
+        return
+    match = re.search(
+        rf"\b{re.escape(evidence.quantity_surface)}\s+(?P<body>.+)$",
+        text,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return
+    item, vague = _item_from_body(match.group("body"))
+    if item and not vague:
+        evidence.partial_item = item
+
+
+def _subject_customer(text: str) -> str | None:
+    match = re.match(
+        r"^\s*([A-Za-z][\w'-]*)\s+(?:took|bought|purchased|paid|gave)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    name = match.group(1)
+    if name.lower() in _SUBJECT_STOP_NAMES:
+        return None
+    return name
 
 
 def _item_after(text: str, verbs: str) -> tuple[str | None, bool]:
@@ -737,13 +939,20 @@ def _item_from_body(body: str) -> tuple[str | None, bool]:
         return None, True
     lead = _LEAD_RE.match(body)
     if lead is None:
-        return body, False
+        if NUMBER_RE.fullmatch(body) is not None:
+            return None, False
+        stripped_pair = _clean_phrase(_PAIR_PREFIX_RE.sub("", body))
+        if stripped_pair.lower() in VAGUE_ITEMS:
+            return None, True
+        return (stripped_pair or None), False
     rest = _clean_phrase(lead.group("rest"))
+    rest = _clean_phrase(_PAIR_PREFIX_RE.sub("", rest))
     for _ in range(2):
         stripped = _ITEM_FILLER_LEAD_RE.sub("", rest)
         if stripped == rest:
             break
         rest = _clean_phrase(stripped)
+    rest = _clean_phrase(_PAIR_PREFIX_RE.sub("", rest))
     if rest.lower() in VAGUE_ITEMS:
         return None, True
     return (rest or None), False

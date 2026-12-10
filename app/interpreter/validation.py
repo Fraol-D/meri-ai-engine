@@ -55,6 +55,67 @@ def unknown_clarification() -> ClarificationResult:
     )
 
 
+_WEAK_SALE_HINT_RE = re.compile(
+    r"\b(?:handed|delivered|charged|billed|collected|received|customer|client|buyer)\b",
+    re.IGNORECASE,
+)
+_WEAK_OUTFLOW_HINT_RE = re.compile(
+    r"\b(?:ordered|restocked|rent|bill|electricity|water|transport|fuel)\b",
+    re.IGNORECASE,
+)
+
+
+def targeted_unknown_clarification(evidence: Evidence) -> ClarificationResult:
+    """Return a targeted confirmation/clarification when partial fields were parsed."""
+    if evidence.money is None and evidence.quantity is None and not evidence.numbers:
+        return unknown_clarification()
+
+    money = _money_phrase(evidence) if evidence.money is not None else None
+    qty = evidence.quantity_surface if evidence.quantity is not None else None
+    item = evidence.partial_item
+    sale_hint = _WEAK_SALE_HINT_RE.search(evidence.original) is not None
+    outflow_hint = _WEAK_OUTFLOW_HINT_RE.search(evidence.original) is not None
+
+    if qty and item and money:
+        verb = "sell" if sale_hint else "sell or buy"
+        if evidence.amount_scope == "total":
+            question = f"Did you {verb} {qty} {item} for {money} total?"
+        elif evidence.amount_scope == "unit":
+            question = f"Did you {verb} {qty} {item} for {money} each?"
+        else:
+            question = (
+                f"Did you {verb} {qty} {item} for {money}, "
+                f"and is that the total or per {_singular(item)}?"
+            )
+        return ClarificationResult(
+            type="clarification",
+            question=question,
+            missing_fields=["intent"],
+        )
+
+    if money:
+        if sale_hint:
+            question = f"Did you receive {money} from a sale or a debt payment?"
+        elif outflow_hint:
+            question = f"Was {money} an expense or a purchase? Please clarify what it was for."
+        else:
+            question = f"Is {money} a sale, purchase, expense, or debt? Please specify the details."
+        return ClarificationResult(
+            type="clarification",
+            question=question,
+            missing_fields=["intent"],
+        )
+
+    if qty and item:
+        return ClarificationResult(
+            type="clarification",
+            question=f"Did you sell, buy, or adjust {qty} {item}? Please include the action and amount.",
+            missing_fields=["intent"],
+        )
+
+    return unknown_clarification()
+
+
 def chitchat_clarification() -> ClarificationResult:
     return ClarificationResult(
         type="clarification",
@@ -175,15 +236,29 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
 def decide(draft: Draft, evidence: Evidence) -> InterpretationResult:
     _enforce_inventory_direction(draft, evidence)
     if draft.event_type not in _EVENTS:
-        return unknown_clarification()
+        return targeted_unknown_clarification(evidence)
+
+    if evidence.conflicting_amounts:
+        surfaces = list(dict.fromkeys(evidence.money_surfaces))
+        if len(surfaces) >= 2:
+            question = f"Which amount is right: {surfaces[0]} or {surfaces[-1]}?"
+        else:
+            question = "Which amount is right?"
+        return ClarificationResult(
+            type="clarification",
+            question=question,
+            missing_fields=["amount"],
+        )
 
     _apply_unit_total(draft)
     missing = collect_missing(draft, evidence)
     if missing:
+        options = ["Total", "Each"] if "amount_scope" in missing else None
         return ClarificationResult(
             type="clarification",
             question=build_question(missing, draft, evidence),
             missing_fields=missing,
+            options=options,
         )
     if draft.date is not None and parse_iso_date(draft.date) is None:
         return ClarificationResult(
@@ -231,7 +306,10 @@ def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
     if event == "customer_debt":
         if not draft.customer:
             missing.append("customer")
-        if draft.amount is None or draft.amount <= 0:
+        scope = draft.amount_scope or evidence.amount_scope
+        if scope == "ambiguous":
+            missing.append("amount_scope")
+        elif draft.amount is None or draft.amount <= 0:
             missing.append("amount")
         if draft.direction not in {"owed_to_business", "owed_by_business"}:
             missing.append("direction")
@@ -280,7 +358,7 @@ def build_question(missing: list[str], draft: Draft, evidence: Evidence) -> str:
 
 def _apply_unit_total(draft: Draft) -> None:
     scope = draft.amount_scope
-    if draft.event_type not in {"sale", "purchase"} or scope != "unit":
+    if draft.event_type not in {"sale", "purchase", "customer_debt"} or scope != "unit":
         return
     if draft.quantity is None or draft.quantity <= 0 or draft.unit_price is None:
         return
@@ -404,8 +482,11 @@ def _debt_amount_question(draft: Draft) -> str:
 
 
 def _singular(noun: str) -> str:
+    if " of " in noun:
+        head, tail = noun.split(" of ", 1)
+        return f"{_singular(head)} of {tail}"
     if noun.endswith("sses"):
-        return noun
+        return noun[:-2]
     if len(noun) > 2 and noun.endswith("s") and not noun.endswith("ss"):
         return noun[:-1]
     return noun
@@ -476,5 +557,5 @@ def _explicit_money_amount(draft: Draft, evidence: Evidence) -> Decimal | None:
 
 def _currency_in_text(code: str, text: str) -> bool:
     if code == "ETB":
-        return re.search(r"\b(birr|etb|ethiopian\s+birr)\b", text, re.IGNORECASE) is not None
+        return re.search(r"\b(birr|br|etb|ethiopian\s+birr)\b", text, re.IGNORECASE) is not None
     return code.lower() in text.lower()

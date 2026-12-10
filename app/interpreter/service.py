@@ -12,6 +12,7 @@ from app.interpreter.validation import (
     chitchat_clarification,
     compound_request_clarification,
     finalize,
+    targeted_unknown_clarification,
     unknown_clarification,
     unsupported_profit_clarification,
 )
@@ -63,7 +64,7 @@ def interpret_text(
     draft: Draft
     if evidence.speech == "unknown":
         if provider is None:
-            return unknown_clarification()
+            return targeted_unknown_clarification(evidence)
         try:
             draft = provider.interpret(cleaned, language)
         except (ProviderUnavailable, ProviderBadResponse) as exc:
@@ -71,7 +72,7 @@ def interpret_text(
                 "LLM provider failed (%s); falling back to deterministic clarification.",
                 type(exc).__name__,
             )
-            return unknown_clarification()
+            return targeted_unknown_clarification(evidence)
     else:
         draft = draft_from_evidence(evidence)
     return finalize(draft, cleaned)

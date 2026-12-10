@@ -9,7 +9,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from app.interpreter.corrections import partition_corrections, revise_corrections
+from app.interpreter.corrections import (
+    normalize_inline_corrections,
+    partition_corrections,
+    revise_corrections,
+)
 from app.interpreter.normalization import find_concrete_dates, mask_spans
 from app.interpreter.rules import (
     NUMBER_RE,
@@ -46,8 +50,8 @@ _SCOPE_ANSWER_RE = re.compile(
     r"apiece|a\s+piece|per\s+[a-z]+|"
     r"(?:the\s+|a\s+)?unit\s+(?:price|cost)|"
     r"(?:the\s+)?total(?:\s+(?:amount|price|cost))?(?:\s+for\s+all(?:\s+\S+){0,3})?|"
-    r"in\s+total|altogether|"
-    r"for\s+all(?:\s+\S+){0,3}|all\s+of\s+them"
+    r"in\s+total|all\s+together|altogether|"
+    r"for\s+all(?:\s+\S+){0,3}|for\s+both(?:\s+\S+){0,3}|all\s+of\s+them"
     r")\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -92,9 +96,12 @@ _TOTAL_CUES = {
     "total price",
     "the total price",
     "in total",
+    "all together",
     "altogether",
     "for all",
     "for all of them",
+    "for both",
+    "for both of them",
     "all of them",
 }
 _UNIT_CUES = {
@@ -193,7 +200,7 @@ def _parse_frontend_continuation(text: str) -> _ParsedContinuation | None:
 
 def _compose(original: str, answer: str, missing: tuple[str, ...]) -> _ComposeResult:
     original = original.strip()
-    answer = answer.strip()
+    answer = normalize_inline_corrections(answer.strip())
     if not answer:
         return _ComposeResult(original)
     missing_set = {field.strip().lower() for field in missing if field.strip()}
@@ -284,6 +291,13 @@ def _compose_single(
             return _ComposeResult(_ensure_cue(original, "total"))
         finished = original if original.endswith(".") else f"{original.rstrip('.!?')}."
         return _ComposeResult(finished)
+    names = {field.strip().lower() for field in missing if field.strip()}
+    if not has_unit and not has_total and (
+        "amount_scope" in names or analyze(original).amount_scope == "ambiguous"
+    ):
+        answer_ev = analyze(phrase)
+        if answer_ev.money_surface is not None:
+            return _ComposeResult(_replace_money_preserving_scope(original, answer_ev.money_surface))
     return _ComposeResult(_attach_price(original, phrase))
 
 
@@ -363,9 +377,9 @@ def _attach_bare_number(
     """Attach a bare numeric clarification answer only when unambiguous.
 
     Requires exactly one of ``amount`` or ``quantity`` to be missing so a bare
-    number is never guessed when both are missing. When only ``amount_scope``
-    is pending on the final answer, a bare number confirms or supplies the total
-    instead of looping forever on the same scope question.
+    number is never guessed when both are missing. When ``amount_scope`` is
+    pending, a bare number never assumes total or per-unit; it keeps scope
+    ambiguous so the engine re-asks.
     """
     parsed = _parse_number(number_surface)
     if parsed is None or parsed <= 0:
@@ -375,10 +389,10 @@ def _attach_bare_number(
     if "amount_scope" in names and "quantity" not in names and "amount" not in names:
         if not is_final:
             return original
-        if evidence.speech in {"sale", "purchase"} and evidence.money is not None:
+        if evidence.speech in {"sale", "purchase", "customer_debt"} and evidence.money is not None:
             if parsed == evidence.money:
-                return _ensure_cue(original, "total")
-            return _replace_money_with_total(original, number_surface)
+                return original
+            return _replace_money_preserving_scope(original, number_surface)
         return None
 
     if "amount" in names and "quantity" in names:
@@ -401,13 +415,13 @@ def _attach_bare_number(
         if not missing_amount and not missing_qty:
             if (
                 is_final
-                and evidence.speech in {"sale", "purchase"}
+                and evidence.speech in {"sale", "purchase", "customer_debt"}
                 and evidence.amount_scope == "ambiguous"
                 and evidence.money is not None
             ):
                 if parsed == evidence.money:
-                    return _ensure_cue(original, "total")
-                return _replace_money_with_total(original, number_surface)
+                    return original
+                return _replace_money_preserving_scope(original, number_surface)
             if not is_final and evidence.money is not None and parsed == evidence.money:
                 return original
             return None
@@ -434,7 +448,7 @@ def _attach_bare_number(
     return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
 
 
-def _replace_money_with_total(original: str, number_surface: str) -> str:
+def _replace_money_preserving_scope(original: str, number_surface: str) -> str:
     _, _, date_spans = find_concrete_dates(original)
     masked = mask_spans(original, date_spans)
     for match in NUMBER_RE.finditer(masked):
@@ -443,8 +457,8 @@ def _replace_money_with_total(original: str, number_surface: str) -> str:
         full_before = masked[: match.start()]
         if _is_money(before, after, full_before):
             replaced = original[: match.start()] + number_surface + original[match.end() :]
-            return _ensure_cue(replaced, "total")
-    return _attach_price(original, f"{number_surface} total")
+            return replaced if replaced.endswith(".") else f"{replaced.rstrip('.!?')}."
+    return _attach_price(original, number_surface)
 
 
 def _is_new_request(answer: str) -> bool:
@@ -462,7 +476,8 @@ def _scope_cue(cue: str) -> str:
         or normalized.startswith("total")
         or normalized.startswith("the total")
         or normalized.startswith("for all")
-        or normalized in {"in total", "altogether", "all of them"}
+        or normalized.startswith("for both")
+        or normalized in {"in total", "all together", "altogether", "all of them"}
     ):
         return "total"
     if (
@@ -490,7 +505,8 @@ def _ensure_cue(original: str, cue: str) -> str:
             return f"{base}."
         return f"{base} total."
     base = re.sub(
-        r"\s*\b(?:in\s+total|altogether|total)\b",
+        r"\s*\b(?:in\s+total|all\s+together|altogether|for\s+all(?:\s+of\s+them)?|"
+        r"for\s+both(?:\s+of\s+them)?|total)\b",
         "",
         base,
         flags=re.IGNORECASE,

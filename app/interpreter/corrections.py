@@ -34,24 +34,29 @@ from app.schemas.responses import ClarificationResult
 
 _NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 _CURRENCY = (
-    r"ethiopian\s+birr|birr|etb|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp"
+    r"ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp"
 )
-_SCOPE = r"each(?:\s+one)?|apiece|a\s+piece|per\s+\w+|in\s+total|altogether|total"
+_SCOPE = (
+    r"each(?:\s+one)?|apiece|a\s+piece|per\s+\w+|"
+    r"in\s+total|all\s+together|altogether|for\s+all(?:\s+of\s+them)?|"
+    r"for\s+both(?:\s+of\s+them)?|total"
+)
 _STRONG_REJECTION = re.compile(
     r"^(?:no+\s*[,:]|no+\s+(?=i\b|the\b|that\b|this\b|it\b|they\b|those\b|"
-    r"quantity\b|qty\b|price\b|amount\b|item\b|date\b)|nope\b|wrong\b)",
+    r"quantity\b|qty\b|price\b|amount\b|item\b|date\b|\d)|nope\b|wrong\b)",
     re.IGNORECASE,
 )
 _PREFACE = re.compile(
-    r"^(?:actually|correction|instead|i\s+meant|i\s+mean)\b",
+    r"^(?:actually|correction|instead|sorry|wait|i\s+meant|i\s+mean)\b",
     re.IGNORECASE,
 )
 _CUE = re.compile(
     r"^(?:"
     r"no+\s*[,:]|no+\s+(?=i\b|the\b|that\b|this\b|it\b|they\b|those\b|"
-    r"quantity\b|qty\b|price\b|amount\b|item\b|date\b)|"
+    r"quantity\b|qty\b|price\b|amount\b|item\b|date\b|\d)|"
     r"nope\b[\s,:-]*|wrong\b[\s,:-]*|"
     r"actually\b[\s,:-]*|correction\b[\s,:-]*|instead\b[\s,:-]*|"
+    r"sorry\b[\s,:-]*|wait\b[\s,:-]*|"
     r"i\s+meant\b[\s,:-]*|i\s+mean\b[\s,:-]*"
     r")\s*",
     re.IGNORECASE,
@@ -104,7 +109,7 @@ _AND_PRICE = re.compile(
 )
 _TRADE_VERB = re.compile(
     r"\b(?:sold|sell|selling|sale|bought|buy|buying|purchased|purchase|"
-    r"spent|spend|spending)\b",
+    r"spent|spend|spending|paid|pay|took)\b",
     re.IGNORECASE,
 )
 # A comma, semicolon, or newline can introduce a correction without a period.
@@ -114,7 +119,8 @@ _CLAUSE_BREAK = re.compile(
     r"(?:(?<=[.!?])\s+|\r?\n\s*"
     r"|(?<!\bno[,;])(?<!\bnope[,;])(?<!\bwrong[,;])"
     r"(?<!\bactually[,;])(?<!\bcorrection[,;])(?<!\binstead[,;])"
-    r"(?<=[,;])\s+(?=(?:nope|no|wrong|actually|correction|instead|"
+    r"(?<!\bsorry[,;])(?<!\bwait[,;])"
+    r"(?<=[,;])\s+(?=(?:nope|no|wrong|actually|correction|instead|sorry|wait|"
     r"i\s+meant|i\s+mean)\b))",
     re.IGNORECASE,
 )
@@ -123,6 +129,39 @@ _AMBIGUOUS_NUMBER_CORRECTION = re.compile(
     rf"^(?:(?:make|change)\s+(?:it|that)\s+(?:to\s+)?|(?:it\s+(?:is|was|should\s+be)\s+|to\s+|be\s+)?)?"
     rf"(?P<number>{NUMBER_RE.pattern})"
     rf"(?:\s+(?P<currency>{_CURRENCY}))?\s*$",
+    re.IGNORECASE,
+)
+_INLINE_NUM_CORRECTION_RE = re.compile(
+    rf"(?<![\d-])(?P<old>{_NUMBER})(?:\s+(?P<old_cur>{_CURRENCY}))?"
+    rf"(?:\s*[,;.\-!]+\s*|\s+)"
+    rf"(?:(?:sorry|no+|nope|i\s+meant?|actually|correction|wait)\b[\s,:\-]*)+"
+    rf"(?:(?:make\s+it|change\s+it\s+to|it(?:'s|\s+is|\s+was))\s+)?"
+    rf"(?P<new>{_NUMBER})(?![\d-])(?:\s+(?P<new_cur>{_CURRENCY}))?",
+    re.IGNORECASE,
+)
+_RESTATED_END_NUM_RE = re.compile(
+    rf"(?<![\d-])(?P<old>{_NUMBER})(?:\s+(?P<old_cur>{_CURRENCY}))?"
+    rf"\s*[.!?]+\s+"
+    rf"(?P<new>{_NUMBER})(?![\d-])(?:\s+(?P<new_cur>{_CURRENCY}))?",
+    re.IGNORECASE,
+)
+_SAFE_AFTER_INLINE_NUM_RE = re.compile(
+    r"^\s*(?:$|[,;:.!?]|(?:for|on|to|from|in|at|and|or|"
+    r"total|in\s+total|all\s+together|altogether|for\s+all|for\s+both|"
+    r"each|apiece|per|unit\s+price|"
+    r"sorry|no+|nope|i\s+meant?|actually|correction|wait|"
+    r"today|tonight|yesterday|tomorrow)\b)",
+    re.IGNORECASE,
+)
+_SAFE_AFTER_RESTATED_BARE_RE = re.compile(
+    r"^\s*(?:$|[.!?]|(?:in\s+total|all\s+together|altogether|"
+    r"for\s+all|for\s+both|total|each|apiece|per\s+\w+|unit\s+price)\b)",
+    re.IGNORECASE,
+)
+_SAFE_AFTER_RESTATED_CUR_RE = re.compile(
+    r"^\s*(?:$|[.!?]|(?:in\s+total|all\s+together|altogether|"
+    r"for\s+all|for\s+both|total|each|apiece|per\s+\w+|unit\s+price|"
+    r"for|on|today|tonight|yesterday|tomorrow)\b)",
     re.IGNORECASE,
 )
 
@@ -195,6 +234,49 @@ class _Change:
         )
 
 
+def normalize_inline_corrections(text: str) -> str:
+    """Collapse inline and sentence-end numeric self-corrections to the last value."""
+    current = text
+    for _ in range(10):
+        date_spans = _date_spans(current)
+
+        def _sub_inline(match: re.Match[str]) -> str:
+            if _covered(match.span("old"), date_spans) or _covered(match.span("new"), date_spans):
+                return match.group(0)
+            old_cur = match.group("old_cur")
+            new_cur = match.group("new_cur")
+            after = current[match.end() : match.end() + 32]
+            if old_cur and not new_cur and _SAFE_AFTER_INLINE_NUM_RE.match(after) is None:
+                return match.group(0)
+            cur = new_cur or old_cur
+            return f"{match.group('new')} {cur}" if cur else match.group("new")
+
+        updated = _INLINE_NUM_CORRECTION_RE.sub(_sub_inline, current)
+        if updated != current:
+            current = updated
+            continue
+
+        date_spans = _date_spans(current)
+
+        def _sub_restated(match: re.Match[str]) -> str:
+            if _covered(match.span("old"), date_spans) or _covered(match.span("new"), date_spans):
+                return match.group(0)
+            old_cur = match.group("old_cur")
+            new_cur = match.group("new_cur")
+            after = current[match.end() : match.end() + 32]
+            safe_re = _SAFE_AFTER_RESTATED_CUR_RE if new_cur else _SAFE_AFTER_RESTATED_BARE_RE
+            if safe_re.match(after) is None:
+                return match.group(0)
+            cur = new_cur or old_cur
+            return f"{match.group('new')} {cur}" if cur else match.group("new")
+
+        updated = _RESTATED_END_NUM_RE.sub(_sub_restated, current)
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
 def partition_corrections(text: str) -> tuple[str, list[str]]:
     """Split ordinary sentences from explicit correction sentences."""
     return _split_clauses(text)
@@ -202,6 +284,7 @@ def partition_corrections(text: str) -> tuple[str, list[str]]:
 
 def revise_corrections(text: str) -> CorrectionRevision:
     """Rewrite text when it contains an explicit correction clause."""
+    text = normalize_inline_corrections(text)
     base, clauses = _split_clauses(text)
     if not clauses:
         return CorrectionRevision(text)
@@ -307,10 +390,25 @@ def _apply_clauses(base: str, clauses: list[str]) -> tuple[str | None, str | Non
     change = _Change()
     rejected = False
     ambiguous_number: str | None = None
+    base_evidence = analyze(base) if base.strip() else None
+    money_only_base = base_evidence is not None and (
+        base_evidence.speech in {"expense", "customer_debt"}
+        or (
+            base_evidence.speech in {"sale", "purchase"}
+            and base_evidence.quantity is None
+            and base_evidence.money is not None
+        )
+    )
     for clause in clauses:
         parsed = _parse_clause(clause)
         strong = _STRONG_REJECTION.match(clause) is not None
         if parsed is None:
+            bare_change = _bare_number_money_change(clause) if money_only_base else None
+            if bare_change is not None:
+                change = change.merge(bare_change)
+                rejected = False
+                ambiguous_number = None
+                continue
             bare_num = _ambiguous_number_value(clause)
             if bare_num is not None:
                 rejected = True
@@ -327,6 +425,23 @@ def _apply_clauses(base: str, clauses: list[str]) -> tuple[str | None, str | Non
     if rejected or not change.any():
         return (None, ambiguous_number) if rejected else (base, None)
     return _rewrite(base, change), None
+
+
+def _bare_number_money_change(sentence: str) -> _Change | None:
+    if not (_STRONG_REJECTION.match(sentence) or _PREFACE.match(sentence)):
+        return None
+    piece = _strip_cues(sentence)
+    if not piece or _is_empty_rejection(piece):
+        return None
+    match = _AMBIGUOUS_NUMBER_CORRECTION.match(piece)
+    if match is None:
+        return None
+    value = _parse_number(match.group("number"))
+    if value is None or value <= 0:
+        return None
+    currency = match.groupdict().get("currency")
+    surface = re.sub(r"\s+", " ", currency).strip() if currency else None
+    return _Change(money=value, currency_surface=surface)
 
 
 def _ambiguous_number_value(sentence: str) -> str | None:

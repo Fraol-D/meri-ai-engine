@@ -55,6 +55,7 @@ def test_scenario_a_with_quantity_asks_scope_and_resolves_all_scope_answers() ->
         "type": "clarification",
         "question": "Is 3,200 ETB the total for all 30 shoes, or 3,200 ETB per shoe?",
         "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
     }
 
     for unit_answer in ("Per shoe.", "It is the unit price.", "Okay, per shoe"):
@@ -115,6 +116,7 @@ def test_scenario_a_without_quantity_accepts_bare_number_and_asks_scope() -> Non
         "type": "clarification",
         "question": "Is 3,200 ETB the total for all 30 shoes, or 3,200 ETB per shoe?",
         "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
     }
 
     # Same via structured context.
@@ -252,11 +254,17 @@ def test_scenario_b_purchase_cost_sentence_resolves_without_looping() -> None:
         "type": "clarification",
         "question": "Is 70,000 the total for all 30 shoes, or 70,000 per shoe?",
         "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
     }
+
+    # Bare amount without total/each must re-ask scope instead of assuming total.
+    bare_reask = _interpret(
+        _frontend_continuation(original, turn1["question"], turn1["missing_fields"], "70,000")
+    )
+    assert bare_reask == turn1
 
     for answer, expected_amount in (
         ("total", 70000),
-        ("70,000", 70000),
         ("70,000. total", 70000),
         ("per shoe", 2100000),
         ("70,000. per shoe", 2100000),
@@ -432,3 +440,270 @@ def test_provider_failure_falls_back_without_raising(error_cls: type[Exception])
     body = response.json()
     assert body["type"] == "clarification"
     assert body["missing_fields"] == ["intent"]
+
+
+# ---------------------------------------------------------------------------
+# Defect 1: Ambiguity rule — never guess scope on bare amount answers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bare_answer", ["3,200", "3200", "3,200 ETB", "3200 birr"])
+def test_scope_bare_amount_answer_reasks_with_non_empty_options(bare_answer: str) -> None:
+    original = "I sold 30 shoes for 3,200 ETB"
+    turn1 = _interpret(original)
+    assert turn1["type"] == "clarification"
+    assert turn1["missing_fields"] == ["amount_scope"]
+    assert turn1["options"] == ["Total", "Each"]
+    assert "3,200 ETB" in turn1["question"]
+
+    # Continuation-text path
+    fc_payload = _interpret(
+        _frontend_continuation(original, turn1["question"], turn1["missing_fields"], bare_answer)
+    )
+    assert fc_payload["type"] == "clarification"
+    assert fc_payload["missing_fields"] == ["amount_scope"]
+    assert fc_payload["options"] == ["Total", "Each"]
+    assert "data" not in fc_payload
+
+    # Structured-context path (with missing_fields and without previous_result)
+    for missing_fields in (("amount_scope",), ()):
+        ctx_payload = _interpret(
+            bare_answer,
+            continuation=Continuation(original_text=original, missing_fields=missing_fields),
+        )
+        assert ctx_payload["type"] == "clarification"
+        assert ctx_payload["missing_fields"] == ["amount_scope"]
+        assert ctx_payload["options"] == ["Total", "Each"]
+        assert "data" not in ctx_payload
+
+
+def test_scope_different_bare_amount_reasks_with_updated_amount_and_options() -> None:
+    original = "I sold 30 shoes for 3,200 ETB"
+    turn1 = _interpret(original)
+    payload = _interpret(
+        _frontend_continuation(original, turn1["question"], turn1["missing_fields"], "3,500")
+    )
+    assert payload["type"] == "clarification"
+    assert payload["missing_fields"] == ["amount_scope"]
+    assert payload["options"] == ["Total", "Each"]
+    assert "3,500" in payload["question"]
+    assert "data" not in payload
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_amount"),
+    [
+        ("total", 3200),
+        ("Total", 3200),
+        ("for all", 3200),
+        ("altogether", 3200),
+        ("in total", 3200),
+        ("each", 96000),
+        ("Each", 96000),
+        ("per shoe", 96000),
+        ("per item", 96000),
+        ("Okay, per shoe", 96000),
+        ("each one", 96000),
+    ],
+)
+def test_scope_explicit_answers_resolve_in_both_continuation_and_context(
+    answer: str,
+    expected_amount: int,
+) -> None:
+    original = "I sold 30 shoes for 3,200 ETB"
+    turn1 = _interpret(original)
+    expected = {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "shoes",
+            "quantity": 30,
+            "amount": expected_amount,
+            "currency": "ETB",
+        },
+    }
+
+    fc_payload = _interpret(
+        _frontend_continuation(original, turn1["question"], turn1["missing_fields"], answer)
+    )
+    assert fc_payload == expected
+
+    ctx_payload = _interpret(
+        answer,
+        continuation=Continuation(original_text=original, missing_fields=("amount_scope",)),
+    )
+    assert ctx_payload == expected
+
+
+def test_http_scope_clarification_returns_options_and_reasks_on_bare_amount() -> None:
+    client = TestClient(create_app(provider=None))
+    r1 = client.post("/interpret", json={"text": "I sold 30 shoes for 3,200 ETB"})
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["type"] == "clarification"
+    assert b1["missing_fields"] == ["amount_scope"]
+    assert len(b1["options"]) == 2
+    assert "Total" in b1["options"]
+    assert "Each" in b1["options"]
+
+    r2 = client.post(
+        "/interpret",
+        json={
+            "text": "3,200",
+            "context": {
+                "original_text": "I sold 30 shoes for 3,200 ETB",
+                "previous_result": {
+                    "type": "clarification",
+                    "missing_fields": ["amount_scope"],
+                    "question": b1["question"],
+                },
+            },
+        },
+    )
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["type"] == "clarification"
+    assert b2["missing_fields"] == ["amount_scope"]
+    assert b2["options"] == ["Total", "Each"]
+
+
+# ---------------------------------------------------------------------------
+# Defect 2: Self-corrections and conflicting amounts
+# ---------------------------------------------------------------------------
+
+
+def test_self_correction_sentence_end_restatement_uses_last_amount() -> None:
+    # Standalone utterance with sentence-ending number immediately restated
+    turn1 = _interpret("I bought stock for 70,000. 80,000 ETB")
+    assert turn1["type"] == "clarification"
+    assert turn1["missing_fields"] == ["quantity"]
+
+    turn2 = _interpret(
+        _frontend_continuation(
+            "I bought stock for 70,000. 80,000 ETB",
+            turn1["question"],
+            turn1["missing_fields"],
+            "10. total",
+        )
+    )
+    assert turn2 == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "stock",
+            "quantity": 10,
+            "amount": 80000,
+            "currency": "ETB",
+        },
+    }
+
+    direct = _interpret("I bought 10 cartons of stock for 70,000. 80,000 ETB total")
+    assert direct == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "cartons of stock",
+            "quantity": 10,
+            "amount": 80000,
+            "currency": "ETB",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I paid 70,000, no, 80,000 for rent",
+        "I paid 70,000 sorry 80,000 for rent",
+        "I paid 70,000 I mean 80,000 for rent",
+        "I paid 70,000, actually, 80,000 for rent",
+        "I paid 70,000, correction, 80,000 for rent",
+        "I paid 70,000, wait, 80,000 for rent",
+        "I paid 70,000 for rent. Sorry, 80,000.",
+        "I paid 70,000 for rent. No 80,000.",
+        "I paid 70,000, no, 75,000, sorry, 80,000 for rent",
+    ],
+)
+def test_self_correction_cues_use_last_stated_amount(text: str) -> None:
+    payload = _interpret(text)
+    assert payload == {
+        "type": "create_event",
+        "event_type": "expense",
+        "data": {
+            "description": "rent",
+            "amount": 80000,
+            "currency": "ETB",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "70,000. 80,000 ETB",
+        "70,000, no, 80,000",
+        "70,000 sorry 80,000",
+        "70,000 I mean 80,000",
+        "70,000, wait, 80,000",
+    ],
+)
+def test_self_correction_inside_clarification_answer_uses_last_amount(answer: str) -> None:
+    payload = _interpret(
+        _frontend_continuation(
+            "I bought 30 shoes.",
+            "How much was the purchase?",
+            ["amount"],
+            answer,
+        )
+    )
+    assert payload == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "shoes",
+            "quantity": 30,
+            "amount": 80000,
+            "currency": "ETB",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "paid 70,000 and 80,000 for rent",
+        "I paid 70,000 birr and 80,000 birr for rent",
+        "I spent 500 birr and 600 birr on transport",
+        "I sold 5 shirts for 900 birr and 1,000 birr total",
+    ],
+)
+def test_conflicting_amounts_without_correction_cue_ask_clarification(text: str) -> None:
+    payload = _interpret(text)
+    assert payload["type"] == "clarification"
+    assert payload["missing_fields"] == ["amount"]
+    assert "data" not in payload
+    assert "which amount" in payload["question"].lower()
+
+
+def test_quantity_and_price_are_not_conflicting_amounts() -> None:
+    ambiguous = _interpret("I sold 30 shoes for 3,200 ETB")
+    assert ambiguous["type"] == "clarification"
+    assert ambiguous["missing_fields"] == ["amount_scope"]
+    assert ambiguous["options"] == ["Total", "Each"]
+
+    missing_item = _interpret("sold 2 at 500 each")
+    assert missing_item["type"] == "clarification"
+    assert missing_item["missing_fields"] == ["item"]
+    assert "data" not in missing_item
+
+    complete = _interpret("sold 2 shirts at 500 each")
+    assert complete == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "shirts",
+            "quantity": 2,
+            "amount": 1000,
+            "currency": "ETB",
+        },
+    }

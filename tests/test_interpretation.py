@@ -49,6 +49,7 @@ def test_sale_amount_scope_is_not_assumed() -> None:
         "type": "clarification",
         "question": "Is 900 birr the total for all five shirts, or 900 birr per shirt?",
         "missing_fields": ["amount_scope"],
+        "options": ["Total", "Each"],
     }
 
 
