@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import random
 import re
 import time
@@ -24,6 +25,7 @@ DEFAULT_MAX_RETRIES = 2
 DEFAULT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
 DEFAULT_JITTER_SECONDS = 0.1
 DEFAULT_TOTAL_BUDGET_SECONDS = 8.0
+MIN_SERVER_DEADLINE_SECONDS = 10
 _MAX_LOG_MESSAGE_CHARS = 200
 
 
@@ -220,7 +222,6 @@ class GeminiChatClient:
 
         effective_model = model or self._model
         effective_timeout = self._timeout if timeout_seconds is None else timeout_seconds
-        timeout_ms = max(1, int(effective_timeout * 1000))
         sdk_client = client if client is not None else self._create_sdk_client(effective_timeout)
 
         system_text = next(
@@ -236,7 +237,7 @@ class GeminiChatClient:
                 temperature=0,
                 response_mime_type="application/json",
                 response_json_schema=LLMRaw.model_json_schema(),
-                http_options=types.HttpOptions(timeout=timeout_ms),
+                http_options=_build_http_options(types, effective_timeout),
             ),
         )
         content = response.text
@@ -253,10 +254,9 @@ class GeminiChatClient:
         except Exception as exc:  # noqa: BLE001
             logger.error("Gemini SDK import failed: %s", type(exc).__name__)
             raise ProviderUnavailable() from None
-        timeout_ms = max(1, int(timeout_seconds * 1000))
         return genai.Client(
             api_key=self._api_key,
-            http_options=types.HttpOptions(timeout=timeout_ms),
+            http_options=_build_http_options(types, timeout_seconds),
         )
 
     def _uses_default_generate(self) -> bool:
@@ -332,6 +332,15 @@ class GeminiChatClient:
 
 
 _DEFAULT_GENERATE = GeminiChatClient._generate
+
+
+def _build_http_options(types: Any, timeout_seconds: float) -> Any:
+    timeout_ms = max(1, int(timeout_seconds * 1000))
+    server_deadline_seconds = max(MIN_SERVER_DEADLINE_SECONDS, math.ceil(timeout_seconds))
+    return types.HttpOptions(
+        timeout=timeout_ms,
+        headers={"X-Server-Timeout": str(server_deadline_seconds)},
+    )
 
 
 def _extract_status_code(exc: Exception) -> int | None:

@@ -8,10 +8,12 @@ from typing import Any
 
 import httpx
 import pytest
+from google import genai
 from google.genai import errors as genai_errors
+from google.genai._api_client import populate_server_timeout_header
 
 from app.config import load_settings
-from app.llm.client import GeminiChatClient
+from app.llm.client import MIN_SERVER_DEADLINE_SECONDS, GeminiChatClient
 from app.llm.errors import ProviderBadResponse, ProviderUnavailable
 from app.main import build_provider
 
@@ -392,3 +394,69 @@ def test_config_loads_optional_fallback_model(monkeypatch: pytest.MonkeyPatch) -
     provider = build_provider(settings_with_fallback)
     assert provider is not None
     assert provider._client._fallback_model == "gemini-2.5-flash-lite"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("timeout_seconds", "total_budget_seconds", "expected_timeout_ms", "expected_server_deadline"),
+    [
+        (3.0, 8.0, 3000, MIN_SERVER_DEADLINE_SECONDS),
+        (8.0, 8.0, 8000, MIN_SERVER_DEADLINE_SECONDS),
+        (30.0, 8.0, 8000, MIN_SERVER_DEADLINE_SECONDS),
+        (15.0, 15.0, 15000, 15),
+    ],
+)
+def test_server_deadline_header_is_at_least_10s_while_client_timeout_stays_short(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_seconds: float,
+    total_budget_seconds: float,
+    expected_timeout_ms: int,
+    expected_server_deadline: int,
+) -> None:
+    created_clients: list[Any] = []
+
+    class _CapturingGenAIClient:
+        def __init__(self, *, api_key: str, http_options: Any) -> None:
+            self.api_key = api_key
+            self.http_options = http_options
+            self.models = _FakeModels([VALID_JSON])
+            self.closed = False
+            created_clients.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(genai, "Client", _CapturingGenAIClient)
+
+    client = GeminiChatClient(
+        api_key="test-key",
+        model="gemini-3.1-flash-lite",
+        timeout_seconds=timeout_seconds,
+        total_budget_seconds=total_budget_seconds,
+        monotonic=lambda: 100.0,
+    )
+
+    result = client.complete(MESSAGES)
+
+    assert result.kind == "clarification"
+    assert len(created_clients) == 1
+    captured_client = created_clients[0]
+    assert captured_client.closed is True
+
+    client_http_options = captured_client.http_options
+    assert client_http_options.timeout == expected_timeout_ms
+    assert int(client_http_options.headers["X-Server-Timeout"]) == expected_server_deadline
+    assert int(client_http_options.headers["X-Server-Timeout"]) >= MIN_SERVER_DEADLINE_SECONDS
+
+    assert len(captured_client.models.calls) == 1
+    request_http_options = captured_client.models.calls[0]["config"].http_options
+    assert request_http_options.timeout == expected_timeout_ms
+    assert int(request_http_options.headers["X-Server-Timeout"]) == expected_server_deadline
+    assert int(request_http_options.headers["X-Server-Timeout"]) >= MIN_SERVER_DEADLINE_SECONDS
+
+
+def test_populate_server_timeout_header_does_not_overwrite_explicit_header() -> None:
+    headers = {"X-Server-Timeout": str(MIN_SERVER_DEADLINE_SECONDS)}
+
+    populate_server_timeout_header(headers, 3)
+
+    assert headers["X-Server-Timeout"] == "10"
