@@ -24,7 +24,8 @@ _API_KEY_PARAM_RE = re.compile(r"(?i)([?&](?:api_?key|key)=)[^&\s\"']+")
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
 DEFAULT_JITTER_SECONDS = 0.1
-DEFAULT_TOTAL_BUDGET_SECONDS = 8.0
+MIN_ATTEMPT_TIMEOUT_SECONDS = 10.0
+DEFAULT_TOTAL_BUDGET_SECONDS = 25.0
 MIN_SERVER_DEADLINE_SECONDS = 10
 _MAX_LOG_MESSAGE_CHARS = 200
 _T = TypeVar("_T")
@@ -119,14 +120,15 @@ class GeminiChatClient:
         total_primary_attempts = 1 + self._max_retries
         sdk_client: Any = None
         if manage_sdk_client:
-            initial_timeout = min(self._timeout, self._total_budget_seconds)
+            initial_timeout = self._attempt_timeout(self._total_budget_seconds)
             sdk_client = self._create_sdk_client(initial_timeout)
 
         try:
             exhausted_transient = False
+            attempts_made = 0
             for attempt in range(1, total_primary_attempts + 1):
                 remaining = deadline - self._monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or (attempt > 1 and remaining < MIN_ATTEMPT_TIMEOUT_SECONDS):
                     logger.error(
                         "Gemini retry budget exhausted: model=%s attempt=%d budget=%.2fs",
                         self._model,
@@ -136,7 +138,8 @@ class GeminiChatClient:
                     exhausted_transient = True
                     break
 
-                attempt_timeout = min(self._timeout, remaining)
+                attempts_made += 1
+                attempt_timeout = self._attempt_timeout(remaining)
                 try:
                     result = invoke(self._model, attempt_timeout, sdk_client)
                 except ProviderBadResponse:
@@ -156,14 +159,13 @@ class GeminiChatClient:
                     can_retry = (
                         transient
                         and has_more_primary
-                        and rem_after_err > 0
-                        and (delay <= 0 or rem_after_err > delay)
+                        and (rem_after_err - delay) >= MIN_ATTEMPT_TIMEOUT_SECONDS
                     )
                     will_try_fallback = (
                         transient
                         and not can_retry
                         and self._fallback_model is not None
-                        and rem_after_err > 0
+                        and rem_after_err >= MIN_ATTEMPT_TIMEOUT_SECONDS
                     )
                     self._log_failure(
                         exc,
@@ -189,9 +191,9 @@ class GeminiChatClient:
 
             if exhausted_transient and self._fallback_model is not None:
                 remaining = deadline - self._monotonic()
-                if remaining > 0:
-                    attempt_timeout = min(self._timeout, remaining)
-                    fallback_attempt = total_primary_attempts + 1
+                if remaining >= MIN_ATTEMPT_TIMEOUT_SECONDS:
+                    attempt_timeout = self._attempt_timeout(remaining)
+                    fallback_attempt = attempts_made + 1
                     logger.info(
                         "Trying Gemini fallback model: primary=%s fallback=%s timeout=%.2fs",
                         self._model,
@@ -348,6 +350,10 @@ class GeminiChatClient:
         if has_var_kw or "client" in params:
             kwargs["client"] = client
         return self._generate(messages, **kwargs)
+
+    def _attempt_timeout(self, remaining: float) -> float:
+        max_timeout = max(MIN_ATTEMPT_TIMEOUT_SECONDS, self._timeout)
+        return max(MIN_ATTEMPT_TIMEOUT_SECONDS, min(max_timeout, remaining))
 
     def _retry_delay(self, retry_index: int) -> float:
         if not self._backoff_seconds:

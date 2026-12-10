@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.interpreter.prompts import SYSTEM_PROMPT, user_prompt
 from app.interpreter.raw import Draft, LLMRaw, draft_from_llm
-from app.llm.client import ChatClient, GeminiChatClient
+from app.llm.client import DEFAULT_TOTAL_BUDGET_SECONDS, ChatClient, GeminiChatClient
 from app.llm.errors import ProviderBadResponse, ProviderUnavailable
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
@@ -29,6 +29,8 @@ class GeminiProvider:
         timeout_seconds: float = 30.0,
         fallback_model: str | None = None,
         client: ChatClient | None = None,
+        *,
+        total_budget_seconds: float = DEFAULT_TOTAL_BUDGET_SECONDS,
     ) -> None:
         if not api_key.strip():
             raise ValueError("GEMINI_API_KEY is not set.")
@@ -37,6 +39,7 @@ class GeminiProvider:
             model=model,
             timeout_seconds=timeout_seconds,
             fallback_model=fallback_model,
+            total_budget_seconds=total_budget_seconds,
         )
 
     def interpret(self, text: str, language: str) -> Draft:

@@ -30,6 +30,7 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "GEMINI_VOICE_MODEL",
         "GEMINI_FALLBACK_MODEL",
         "GEMINI_TIMEOUT_SECONDS",
+        "GEMINI_TOTAL_BUDGET_SECONDS",
         "CORS_ORIGINS",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -214,7 +215,7 @@ def test_provider_transient_error_retried_then_returns_503(
     monkeypatch.setenv("GEMINI_VOICE_API_KEY", "voice-test-key")
     created, sleeps = _install_fake_genai(
         monkeypatch,
-        [_server_error(503), _server_error(500), _server_error(504)],
+        [_server_error(503), _server_error(500), _server_error(504), _server_error(503)],
     )
 
     client = TestClient(create_app(provider=None))
@@ -226,7 +227,12 @@ def test_provider_transient_error_retried_then_returns_503(
     assert response.status_code == 503
     assert response.json() == {"error": "transcription_unavailable"}
     assert len(created) == 1
-    assert len(created[0].models.calls) == 3
+    assert [call["model"] for call in created[0].models.calls] == [
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+    ]
     assert len(sleeps) == 2
     assert created[0].closed is True
 
