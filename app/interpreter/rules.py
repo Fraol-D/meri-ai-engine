@@ -29,6 +29,10 @@ from app.interpreter.units import strip_unit_from_item
 _LETTER = r"[A-Za-z\u1200-\u137F]"
 _AMHARIC_SALE_VERBS = r"ሸጥኩኝ|ሸጥኩ|ሸጨ|ሸጬ|ሸጥን"
 _AMHARIC_PURCHASE_VERBS = r"ገዛሁኝ|ገዛሁ|ገዛን"
+_AMHARIC_REPAYMENT_VERBS = (
+    r"ከፈለኝ|ከፈለችኝ|ከፈሉኝ|መለሰልኝ|መለሰችልኝ|መለሱልኝ|መለሰ|መለሰች|መለሱ"
+)
+_AMHARIC_CREDIT_WORDS = r"በዱቤ|ዱቤ"
 _AMHARIC_TRADE_VERB_RE = re.compile(
     rf"(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS})(?![\u1200-\u137F])"
 )
@@ -37,6 +41,38 @@ _AMHARIC_SALE_VERB_RE = re.compile(
 )
 _AMHARIC_PURCHASE_VERB_RE = re.compile(
     rf"(?<![\u1200-\u137F])(?:{_AMHARIC_PURCHASE_VERBS})(?![\u1200-\u137F])"
+)
+_AMHARIC_REPAYMENT_RE = re.compile(
+    rf"(?<![\u1200-\u137F])(?:{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F])"
+)
+_AMHARIC_CREDIT_RE = re.compile(
+    rf"(?<![\u1200-\u137F])(?:{_AMHARIC_CREDIT_WORDS})(?![\u1200-\u137F])"
+)
+_CREDIT_CUE_RE = re.compile(
+    r"\b(?:on\s+credit|on\s+tab|credit\s+sale|for\s+credit|by\s+credit|in\s+credit|"
+    r"(?:will|to)\s+pay\s+later|pay\s+later)\b"
+    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_CREDIT_WORDS})(?![\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_REPAYMENT_RE = re.compile(
+    r"\b(?:paid\s+(?:me|us)\s+back|paid\s+back|paid\s+off|paid\s+(?:me|us)|"
+    r"repaid|repay|settled|settle)\b"
+    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_DEBT_SETTLE_PAYMENT_RE = re.compile(
+    rf"\bpaid\s+{NUMBER_EXPR}(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))?"
+    r"\s+(?:of|towards?|for|on)\s+(?:(?:his|her|their|the)\s+)?(?:debt|credit|tab|balance)\b",
+    re.IGNORECASE,
+)
+_TRADE_ACTIVITY_RE = re.compile(
+    r"\b(?:sold|sell|selling|sale|bought|buy|buying|purchased|purchase|took)\b"
+    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS})(?![\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_SUPPLIER_CREDIT_START_RE = re.compile(
+    r"^\s*(?:i|we)\s+(?:just\s+|have\s+|had\s+)?(?:bought|buy|buying|purchased|purchase)\b",
+    re.IGNORECASE,
 )
 
 CURRENCY_RE = re.compile(
@@ -188,7 +224,88 @@ _SUBJECT_STOP_NAMES = STOP_NAMES | {
     "buyer",
     "person",
     "guy",
+    "today",
+    "yesterday",
+    "tonight",
+    "tomorrow",
+    "earlier",
+    "just",
+    "also",
+    "then",
+    "still",
+    "already",
+    "and",
+    "but",
+    "so",
+    "ዛሬ",
+    "ትናንት",
+    "ትላንት",
+    "ትናንትና",
+    "ትላንትና",
+    "እኔ",
+    "እኛ",
 }
+_AMHARIC_TO_STOP = frozenset({"አንዱ", "አንድ", "ሁለት", "ሶስት", "ሦስት", "አራት", "አምስት"})
+_PARTY_TOKEN = r"[A-Za-z\u1200-\u137F][\w\u1200-\u137F'-]*"
+_PAID_AND_OWED_CLAUSE_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+|\s+)"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"paid(?:\s+(?:me|us))?\s+"
+    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    r"(?:\s*(?:,|and|but)\s*|\s+)"
+    r"(?:(?:he|she|they|customer|client|buyer)\s+)?(?:still\s+)?"
+    r"(?:owes?|owed)(?:\s+(?:me|us))?\s+"
+    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?",
+    re.IGNORECASE,
+)
+_PAID_AND_REST_CLAUSE_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+|\s+)"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"paid(?:\s+(?:me|us))?\s+"
+    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    r"(?:\s*(?:,|and|but)\s*|\s+)"
+    r"(?:(?:he|she|they|customer|client|buyer)\s+)?(?:still\s+)?"
+    r"(?:(?:owes?|owed)(?:\s+(?:me|us))?\s+(?:the\s+)?(?:rest|remaining|balance)|"
+    r"(?:will\s+pay|to\s+pay|pay)\s+(?:the\s+)?(?:rest|remaining|balance)\s+later)\b",
+    re.IGNORECASE,
+)
+_NUM_PAID_NUM_OWED_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+)"
+    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s+paid"
+    r"(?:\s*(?:,|and|but)\s*|\s+)"
+    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s+(?:owed|owes|remaining|left)\b",
+    re.IGNORECASE,
+)
+_WILL_PAY_LATER_CLAUSE_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+)?"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"(?:(?:will|to)\s+pay\s+later|pay\s+later)\b",
+    re.IGNORECASE,
+)
+_TRAILING_PAID_AFTER_PRICE_RE = re.compile(
+    r"(?:[,;.]\s*)"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"paid(?:\s+(?:me|us))?\s+"
+    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    r"(?:\s+now|\s+upfront|\s+today)?\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_OWED_AFTER_PRICE_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+)"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"(?:still\s+)?(?:owes?|owed)(?:\s+(?:me|us))?\s+"
+    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_OWES_REST_RE = re.compile(
+    r"(?:[,;.]\s*|\s+(?:and|but)\s+)"
+    rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
+    r"(?:still\s+)?(?:owes?|owed)(?:\s+(?:me|us))?\s+(?:the\s+)?(?:rest|remaining|balance)\b",
+    re.IGNORECASE,
+)
+_AMHARIC_TO_CUSTOMER_RE = re.compile(
+    r"(?<![\u1200-\u137F])ለ(?P<name>[\u1200-\u137F]{2,})(?![\u1200-\u137F])"
+)
 _CASH_TRANSFER_FOR_RE = re.compile(
     r"\b(?:(?:paid|gave)\s+(?:me|us)|"
     r"(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid|"
@@ -229,17 +346,20 @@ _PURCHASE_COST_OF_RE = re.compile(
 )
 _BUSINESS_TOPIC_RE = re.compile(
     r"\b(?:sold|sell|selling|sale|sales|bought|buy|buying|purchased|purchase|purchases|"
-    r"spent|spend|spending|expense|expenses|paid|pay|cost|costs|price|birr|br|etb|usd|dollars?|"
-    r"owe|owes|owed|debt|debts|credit|inventory|stock|profit|profits|revenue|margin|"
+    r"spent|spend|spending|expense|expenses|paid|pay|repaid|repay|settled|settle|"
+    r"cost|costs|price|birr|br|etb|usd|dollars?|"
+    r"owe|owes|owed|debt|debts|credit|tab|inventory|stock|profit|profits|revenue|margin|"
     r"lost|damaged|stolen|stole|spoiled|spoil|spoilage|removed|remove|broke|broken|found)\b"
-    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|ብር)(?![\u1200-\u137F])",
+    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|"
+    rf"{_AMHARIC_REPAYMENT_VERBS}|{_AMHARIC_CREDIT_WORDS}|ብር)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 _TRANSACTION_STATEMENT_RE = re.compile(
     r"\b(?:sold|sell|selling|bought|buy|buying|purchased|purchase|stock(?:ed|ing)?\s+in|"
-    r"spent|spend|spending|expense|paid|cost|costs|"
+    r"spent|spend|spending|expense|paid|repaid|repay|settled|settle|cost|costs|"
     r"owe|owes|owed|lost|damaged|stolen|stole|spoiled|removed|broke|broken|found)\b"
-    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS})(?![\u1200-\u137F])",
+    rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|"
+    rf"{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 _CHITCHAT_RE = re.compile(
@@ -323,6 +443,13 @@ class Evidence:
     discount_type: str | None = None
     discount_value: Decimal | None = None
     discount_unclear: bool = False
+    is_credit: bool = False
+    paid_amount: Decimal | None = None
+    owed_amount: Decimal | None = None
+    owes_rest: bool = False
+    credit_payment_invalid: bool = False
+    credit_customer: str | None = None
+    note: str | None = None
 
 
 def is_chitchat(text: str) -> bool:
@@ -414,15 +541,19 @@ def analyze(text: str) -> Evidence:
     date_masked = mask_spans(working, spans + unresolved_spans + yesterday_spans + omitted_spans)
     _extract_currency(date_masked, evidence)
     discount_spans = _extract_discount(date_masked, evidence)
-    masked = mask_spans(date_masked, discount_spans)
-    trade_text = mask_spans(working, discount_spans)
+    after_discount = mask_spans(date_masked, discount_spans)
+    credit_spans = _extract_credit_payment(after_discount, evidence)
+    masked = mask_spans(after_discount, credit_spans)
+    trade_text = mask_spans(working, discount_spans + credit_spans)
 
     _extract_numbers(masked, evidence)
     _extract_vague(masked, evidence)
     _extract_speech(trade_text, evidence)
     _extract_scope(trade_text, evidence)
 
-    if evidence.speech == "customer_debt":
+    if evidence.speech == "debt_payment":
+        _extract_debt_payment(working, evidence)
+    elif evidence.speech == "customer_debt":
         _extract_debt(working, evidence)
     elif evidence.speech == "inventory_adjustment":
         _extract_inventory(working, evidence)
@@ -473,6 +604,10 @@ def draft_from_evidence(evidence: Evidence) -> Draft:
         reason=evidence.reason,
         direction=evidence.direction,
         date=date,
+        note=evidence.note,
+        paid_amount=evidence.paid_amount,
+        owed_amount=evidence.owed_amount,
+        is_credit=evidence.is_credit,
         vague_quantity=evidence.vague_quantity,
         vague_amount=evidence.vague_amount,
         vague_item=evidence.vague_item,
@@ -480,6 +615,151 @@ def draft_from_evidence(evidence: Evidence) -> Draft:
         discount_value=evidence.discount_value,
         discount_unclear=evidence.discount_unclear,
     )
+
+
+def _clean_credit_subject(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip(" \t\r\n.,!?:;\"'")
+    if not cleaned:
+        return None
+    if cleaned.lower() in _SUBJECT_STOP_NAMES:
+        return None
+    if _parse_number(cleaned) is not None:
+        return None
+    return cleaned
+
+
+def _extract_credit_payment(text: str, evidence: Evidence) -> list[tuple[int, int]]:
+    """Extract credit / partial-payment clauses on sales and return spans to mask."""
+    if _TRADE_ACTIVITY_RE.search(text) is None:
+        return []
+    if _SUPPLIER_CREDIT_START_RE.match(text) is not None:
+        return []
+
+    spans: list[tuple[int, int]] = []
+
+    if _AMHARIC_SALE_VERB_RE.search(text) is not None:
+        am_to = _AMHARIC_TO_CUSTOMER_RE.search(text)
+        if am_to is not None:
+            name = am_to.group("name").strip()
+            if name and name not in _AMHARIC_TO_STOP and _parse_number(name) is None:
+                evidence.credit_customer = name
+                spans.append(am_to.span())
+
+    working = mask_spans(text, spans) if spans else text
+
+    def _record_paid_owed(
+        paid_raw: str | None,
+        owed_raw: str | None,
+        subj_raw: str | None = None,
+    ) -> None:
+        subj = _clean_credit_subject(subj_raw)
+        if subj and not evidence.credit_customer:
+            evidence.credit_customer = subj
+        if paid_raw is not None:
+            paid_val = _parse_number(paid_raw)
+            if (
+                paid_val is None
+                or not paid_val.is_finite()
+                or paid_val < 0
+                or paid_val > MAX_AMOUNT
+            ):
+                evidence.credit_payment_invalid = True
+            else:
+                evidence.paid_amount = paid_val
+        if owed_raw is not None:
+            owed_val = _parse_number(owed_raw)
+            if (
+                owed_val is None
+                or not owed_val.is_finite()
+                or owed_val < 0
+                or owed_val > MAX_AMOUNT
+            ):
+                evidence.credit_payment_invalid = True
+            else:
+                evidence.owed_amount = owed_val
+
+    matched_split = False
+    for pattern in (_PAID_AND_OWED_CLAUSE_RE, _NUM_PAID_NUM_OWED_RE):
+        match = pattern.search(working)
+        if match is not None:
+            spans.append(match.span())
+            _record_paid_owed(
+                match.group("paid"),
+                match.group("owed"),
+                match.groupdict().get("subj"),
+            )
+            matched_split = True
+            break
+
+    if not matched_split:
+        rest_match = _PAID_AND_REST_CLAUSE_RE.search(working)
+        if rest_match is not None:
+            spans.append(rest_match.span())
+            _record_paid_owed(
+                rest_match.group("paid"),
+                None,
+                rest_match.groupdict().get("subj"),
+            )
+            evidence.owes_rest = True
+            matched_split = True
+
+    working = mask_spans(text, spans) if spans else text
+    if not matched_split:
+        owed_only = _TRAILING_OWED_AFTER_PRICE_RE.search(working)
+        if owed_only is not None:
+            spans.append(owed_only.span())
+            _record_paid_owed(
+                None,
+                owed_only.group("owed"),
+                owed_only.groupdict().get("subj"),
+            )
+            matched_split = True
+        else:
+            paid_after = _TRAILING_PAID_AFTER_PRICE_RE.search(working)
+            if paid_after is not None:
+                before_paid = working[: paid_after.start()]
+                if (
+                    UNIT_CUE_RE.search(before_paid) is not None
+                    or TOTAL_RE.search(before_paid) is not None
+                    or re.search(r"\b(?:for|at)\s+" + NUMBER_EXPR, before_paid, re.IGNORECASE)
+                    is not None
+                ):
+                    spans.append(paid_after.span())
+                    _record_paid_owed(
+                        paid_after.group("paid"),
+                        None,
+                        paid_after.groupdict().get("subj"),
+                    )
+                    matched_split = True
+
+    working = mask_spans(text, spans) if spans else text
+    owes_rest_only = _TRAILING_OWES_REST_RE.search(working)
+    if owes_rest_only is not None:
+        spans.append(owes_rest_only.span())
+        subj = _clean_credit_subject(owes_rest_only.groupdict().get("subj"))
+        if subj and not evidence.credit_customer:
+            evidence.credit_customer = subj
+        evidence.owes_rest = True
+
+    working = mask_spans(text, spans) if spans else text
+    pay_later = _WILL_PAY_LATER_CLAUSE_RE.search(working)
+    if pay_later is not None:
+        spans.append(pay_later.span())
+        subj = _clean_credit_subject(pay_later.groupdict().get("subj"))
+        if subj and not evidence.credit_customer:
+            evidence.credit_customer = subj
+        evidence.is_credit = True
+
+    working = mask_spans(text, spans) if spans else text
+    for credit_match in _CREDIT_CUE_RE.finditer(working):
+        spans.append(credit_match.span())
+        evidence.is_credit = True
+
+    if evidence.is_credit and evidence.paid_amount is None and evidence.owed_amount is None:
+        evidence.paid_amount = Decimal(0)
+    return spans
 
 
 def _extract_discount(text: str, evidence: Evidence) -> list[tuple[int, int]]:
@@ -638,8 +918,10 @@ def _is_money(
             return False
         return True
     if re.search(
-        r"(?:\b(?:paid|pay|spent|spend|spending|got|received|costing|priced\s+at|"
-        r"gave\s+(?:me|us)|paid\s+(?:me|us)|owe|owes|owed)\b|"
+        r"(?:\b(?:paid\s+(?:me|us)\s+back|paid\s+back|paid\s+off|paid\s+(?:me|us)|"
+        r"paid|pay|repaid|repay|settled|settle|"
+        r"spent|spend|spending|got|received|costing|priced\s+at|"
+        r"gave\s+(?:me|us)|(?:owe|owes|owed)(?:\s+(?:me|us))?)\b|"
         rf"(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|በ))\s*$",
         before,
         re.IGNORECASE,
@@ -647,17 +929,24 @@ def _is_money(
         if (
             not re.match(rf"\s+{_LETTER}", after)
             or re.match(
-                r"\s+(?:(?:for|on|and|or|to|in|total|in\s+total|all\s+together|altogether|"
+                r"\s+(?:(?:for|of|towards?|back|off|from|on|and|or|to|in|"
+                r"total|in\s+total|all\s+together|altogether|"
                 r"for\s+all|for\s+both|each|apiece|per|unit\s+price|"
                 r"today|tonight|yesterday|tomorrow|earlier|this|last|next)\b|"
                 rf"(?:ብር|እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|ዛሬ|ትናንት|ትላንት|"
-                rf"{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS})(?![\u1200-\u137F]))",
+                rf"{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|"
+                rf"{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F]))",
                 after,
                 re.IGNORECASE,
             )
             is not None
         ):
             return True
+    if re.match(
+        rf"\s+(?:{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F])",
+        after,
+    ):
+        return True
     if (
         not has_prior_money
         and re.search(
@@ -710,17 +999,40 @@ def _note_unknown_currency(after: str, evidence: Evidence) -> None:
         "per",
         "in",
         "on",
+        "of",
         "for",
         "to",
         "from",
+        "towards",
+        "toward",
+        "back",
+        "off",
         "and",
         "or",
         "the",
+        "his",
+        "her",
+        "their",
+        "my",
+        "our",
         "all",
         "both",
         "together",
         "altogether",
         "credit",
+        "tab",
+        "debt",
+        "balance",
+        "remaining",
+        "owed",
+        "owes",
+        "paid",
+        "will",
+        "customer",
+        "client",
+        "he",
+        "she",
+        "they",
         "today",
         "tonight",
         "yesterday",
@@ -751,6 +1063,17 @@ def _note_unknown_currency(after: str, evidence: Evidence) -> None:
         "ገዛሁ",
         "ገዛሁኝ",
         "ገዛን",
+        "ዱቤ",
+        "በዱቤ",
+        "ከፈለኝ",
+        "ከፈለችኝ",
+        "ከፈሉኝ",
+        "መለሰ",
+        "መለሰች",
+        "መለሰልኝ",
+        "መለሰችልኝ",
+        "መለሱልኝ",
+        "መለሱ",
         "በ",
     }:
         return
@@ -819,6 +1142,11 @@ def _extract_speech(text: str, evidence: Evidence) -> None:
         evidence.speech = "customer_debt"
     elif inventory_polarity(text) is not None:
         evidence.speech = "inventory_adjustment"
+    elif (
+        _REPAYMENT_RE.search(text) is not None
+        or _DEBT_SETTLE_PAYMENT_RE.search(text) is not None
+    ):
+        evidence.speech = "debt_payment"
     elif re.search(r"\bon\s+credit\b", text, re.IGNORECASE):
         evidence.speech = "customer_debt"
     elif re.search(
@@ -826,10 +1154,13 @@ def _extract_speech(text: str, evidence: Evidence) -> None:
         r"\b(?:customer|client|buyer|lady|man|woman)\s+(?:bought|purchased)\b",
         text,
         re.IGNORECASE,
+    ) or (
+        _subject_customer(text) is not None
+        and re.search(r"\b(?:bought|purchased)\b", text, re.IGNORECASE) is not None
     ):
         evidence.speech = "sale"
     elif re.search(
-        r"\b(?:paid|gave)\s+(?:me|us)\b|"
+        r"\bgave\s+(?:me|us)\b|"
         r"\b(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid\b",
         text,
         re.IGNORECASE,
@@ -897,7 +1228,7 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
     )
     trade = evidence.speech in {"sale", "purchase", "unknown"} or debt_with_qty
     if (
-        evidence.speech in {"expense", "inventory_adjustment", "query"}
+        evidence.speech in {"expense", "inventory_adjustment", "query", "debt_payment"}
         or not trade
         or evidence.negative_amount
         or (evidence.money is not None and evidence.money <= 0)
@@ -960,7 +1291,12 @@ def _extract_trade(text: str, evidence: Evidence) -> None:
     evidence.item = item
     evidence.vague_item = vague_item or evidence.vague_item
     if evidence.speech == "sale":
-        evidence.customer = _named_party(text, "to") or _subject_customer(text)
+        evidence.customer = (
+            _named_party(text, "to")
+            or _subject_customer(text)
+            or _sold_indirect_customer(text)
+            or evidence.credit_customer
+        )
     else:
         evidence.supplier = _named_party(text, "from")
 
@@ -1041,7 +1377,57 @@ def _extract_expense(text: str, evidence: Evidence) -> None:
     evidence.description = description
 
 
+def _extract_debt_payment(text: str, evidence: Evidence) -> None:
+    if evidence.money is None and len(evidence.numbers) == 1:
+        evidence.money = evidence.numbers[0]
+        if evidence.money < 0:
+            evidence.negative_amount = True
+    # Strip leading date tokens (e.g. "Yesterday Abebe paid me 400 birr").
+    cleaned = _SURFACE_DATE_RE.sub(" ", text).strip(" ,.")
+    customer = (
+        _repayment_subject_customer(cleaned)
+        or _named_party(cleaned, "from")
+    )
+    evidence.customer = customer
+
+
+def _repayment_subject_customer(text: str) -> str | None:
+    en_match = re.match(
+        rf"^\s*(?:(?:the|a)\s+)?(?P<name>{_PARTY_TOKEN})\s+"
+        r"(?:just\s+|has\s+|had\s+)?"
+        r"(?:paid|repaid|repay|settled|settle)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if en_match is not None:
+        return _clean_credit_subject(en_match.group("name"))
+    if _AMHARIC_REPAYMENT_RE.search(text) is not None:
+        am_match = re.match(
+            rf"^\s*(?P<name>{_PARTY_TOKEN})\s+(?={NUMBER_EXPR}|{_AMHARIC_REPAYMENT_VERBS})",
+            text,
+            re.IGNORECASE,
+        )
+        if am_match is not None:
+            return _clean_credit_subject(am_match.group("name"))
+    return None
+
+
+def _sold_indirect_customer(text: str) -> str | None:
+    match = re.search(
+        rf"\bsold\s+(?P<name>{_PARTY_TOKEN})\s+(?={NUMBER_EXPR})",
+        text,
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    return _clean_credit_subject(match.group("name"))
+
+
 def _extract_debt(text: str, evidence: Evidence) -> None:
+    if evidence.money is None and len(evidence.numbers) == 1:
+        evidence.money = evidence.numbers[0]
+        if evidence.money < 0:
+            evidence.negative_amount = True
     owes_me = re.search(r"\b([A-Za-z][\w'-]*)\s+owes\s+me\b", text, re.IGNORECASE)
     i_owe = re.search(r"\bI\s+owe\s+([A-Za-z][\w'-]*)\b", text, re.IGNORECASE)
     owes = re.search(r"\b([A-Za-z][\w'-]*)\s+owes\b", text, re.IGNORECASE)
@@ -1083,20 +1469,28 @@ def _extract_partial_item(text: str, evidence: Evidence) -> None:
 
 
 def _subject_customer(text: str) -> str | None:
+    cleaned = _SURFACE_DATE_RE.sub(" ", text).strip(" ,.")
     match = re.match(
-        r"^\s*([A-Za-z][\w'-]*)\s+(?:took|bought|purchased|paid|gave)\b",
-        text,
+        rf"^\s*({_PARTY_TOKEN})\s+(?:took|bought|purchased|paid|gave)\b",
+        cleaned,
         re.IGNORECASE,
     )
     if match is None:
         return None
     name = match.group(1)
-    if name.lower() in _SUBJECT_STOP_NAMES:
+    if name.lower() in _SUBJECT_STOP_NAMES or _parse_number(name) is not None:
         return None
     return name
 
 
 def _item_after(text: str, verbs: str) -> tuple[str | None, bool]:
+    indirect = re.search(
+        rf"\bsold\s+(?P<name>{_PARTY_TOKEN})\s+(?P<body>{NUMBER_EXPR}.*)$",
+        text,
+        re.IGNORECASE,
+    )
+    if indirect is not None and _clean_credit_subject(indirect.group("name")) is not None:
+        return _item_from_body(indirect.group("body"))
     match = re.search(rf"\b(?:{verbs})\s+(?P<body>.*)$", text, re.IGNORECASE)
     if match is None:
         return None, False
@@ -1161,11 +1555,14 @@ def _item_from_body(body: str) -> tuple[str | None, bool]:
 
 
 def _named_party(text: str, preposition: str) -> str | None:
-    match = re.search(rf"\b{preposition}\s+([A-Za-z][\w'-]*)", text, re.IGNORECASE)
+    match = re.search(rf"\b{preposition}\s+({_PARTY_TOKEN})", text, re.IGNORECASE)
     if match is None:
         return None
     name = match.group(1)
-    if name.lower() in STOP_NAMES:
+    if (
+        name.lower() in _SUBJECT_STOP_NAMES | {"credit", "tab", "pay", "later"}
+        or _parse_number(name) is not None
+    ):
         return None
     return name
 

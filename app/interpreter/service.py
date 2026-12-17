@@ -5,8 +5,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from app.interpreter.continuation import Continuation, resolve_utterance
+from app.interpreter.continuation import (
+    Continuation,
+    _parse_frontend_continuation,
+    resolve_utterance,
+)
 from app.interpreter.corrections import replacement_clarification
+from app.interpreter.followup import try_followup_correction
 from app.interpreter.raw import Draft
 from app.interpreter.rules import analyze, draft_from_evidence
 from app.interpreter.validation import (
@@ -20,6 +25,7 @@ from app.interpreter.validation import (
 )
 from app.llm.errors import ProviderBadResponse, ProviderBusy, ProviderUnavailable
 from app.llm.provider import LLMProvider
+from app.schemas.requests import RecentEvent
 from app.schemas.responses import InterpretationResult
 
 logger = logging.getLogger(__name__)
@@ -42,6 +48,7 @@ class InterpreterService:
         known_items: Sequence[str] | None = None,
         recent_items: Sequence[str] | None = None,
         known_items_total: int | None = None,
+        recent_event: RecentEvent | None = None,
     ) -> InterpretationResult:
         return interpret_text(
             text,
@@ -51,6 +58,7 @@ class InterpreterService:
             known_items=known_items,
             recent_items=recent_items,
             known_items_total=known_items_total,
+            recent_event=recent_event,
         )
 
 
@@ -63,7 +71,47 @@ def interpret_text(
     known_items: Sequence[str] | None = None,
     recent_items: Sequence[str] | None = None,
     known_items_total: int | None = None,
+    recent_event: RecentEvent | None = None,
 ) -> InterpretationResult:
+    effective_known = (
+        known_items
+        if known_items is not None
+        else (continuation.known_items if continuation is not None else ())
+    )
+    effective_recent = (
+        recent_items
+        if recent_items is not None
+        else (continuation.recent_items if continuation is not None else ())
+    )
+    effective_known_total = (
+        known_items_total
+        if known_items_total is not None
+        else (continuation.known_items_total if continuation is not None else None)
+    )
+    effective_recent_event = (
+        recent_event
+        if recent_event is not None
+        else (continuation.recent_event if continuation is not None else None)
+    )
+
+    raw_trimmed = text.replace("\r\n", "\n").strip()
+    if not raw_trimmed:
+        raise EmptyUtterance()
+
+    has_pending_clarification = bool(
+        (continuation is not None and continuation.original_text.strip())
+        or _parse_frontend_continuation(raw_trimmed) is not None
+    )
+    if effective_recent_event is not None and not has_pending_clarification:
+        followup = try_followup_correction(
+            raw_trimmed,
+            effective_recent_event,
+            known_items=effective_known,
+            recent_items=effective_recent,
+        )
+        if followup is not None:
+            return followup
+
     resolved = resolve_utterance(text, continuation)
     if resolved.unrelated_message:
         return unknown_clarification()
@@ -100,21 +148,6 @@ def interpret_text(
             return targeted_unknown_clarification(evidence)
     else:
         draft = draft_from_evidence(evidence)
-    effective_known = (
-        known_items
-        if known_items is not None
-        else (continuation.known_items if continuation is not None else ())
-    )
-    effective_recent = (
-        recent_items
-        if recent_items is not None
-        else (continuation.recent_items if continuation is not None else ())
-    )
-    effective_known_total = (
-        known_items_total
-        if known_items_total is not None
-        else (continuation.known_items_total if continuation is not None else None)
-    )
     return finalize(
         draft,
         cleaned,
@@ -122,4 +155,5 @@ def interpret_text(
         recent_items=effective_recent,
         known_items_total=effective_known_total,
         confirmed_new_item=resolved.confirmed_new_item,
+        recent_event=effective_recent_event,
     )

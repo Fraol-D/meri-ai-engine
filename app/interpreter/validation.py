@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from decimal import Decimal
 
+from app.interpreter.followup import build_update_from_llm_draft
 from app.interpreter.normalization import (
     MAX_AMOUNT,
     MAX_QUANTITY,
@@ -40,6 +41,7 @@ from app.interpreter.units import (
     text_candidate_matches,
 )
 from app.llm.errors import BUSY_MESSAGE, clamp_retry_after
+from app.schemas.requests import RecentEvent
 from app.schemas.responses import (
     ClarificationResult,
     CreateEventResult,
@@ -60,7 +62,7 @@ _ORDER = [
     "currency",
     "date",
 ]
-_EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt"}
+_EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt", "debt_payment"}
 _PHRASE_LIMIT = 80
 
 
@@ -196,6 +198,7 @@ def finalize(
     recent_items: Sequence[str] = (),
     known_items_total: int | None = None,
     confirmed_new_item: str | None = None,
+    recent_event: RecentEvent | None = None,
 ) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
@@ -207,6 +210,16 @@ def finalize(
         return unsupported_profit_clarification()
     if evidence.speech == "query" or (draft.kind == "query" and evidence.speech == "query"):
         return QueryResult(type="query", query=text.strip())
+    if draft.kind == "update_event":
+        if recent_event is None:
+            return targeted_unknown_clarification(evidence)
+        return build_update_from_llm_draft(
+            draft,
+            text,
+            recent_event,
+            known_items=known_items,
+            recent_items=recent_items,
+        )
     if evidence.speech != "unknown":
         grounded = draft_from_evidence(evidence)
     else:
@@ -236,11 +249,29 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         category=_phrase(draft.category, text),
         reason=_phrase(draft.reason, text),
         direction=_direction(draft.direction, text),
+        note=_phrase(draft.note, text),
         query=text.strip() if draft.kind == "query" else None,
         discount_type=evidence.discount_type,
         discount_value=evidence.discount_value,
         discount_unclear=evidence.discount_unclear,
+        is_credit=evidence.is_credit,
+        owed_amount=evidence.owed_amount,
     )
+    if evidence.paid_amount is not None:
+        grounded.paid_amount = evidence.paid_amount
+    elif evidence.is_credit:
+        grounded.paid_amount = Decimal(0)
+    elif (
+        grounded.event_type == "sale"
+        and draft.paid_amount is not None
+        and draft.paid_amount.is_finite()
+        and draft.paid_amount >= 0
+        and (
+            draft.paid_amount in evidence.numbers
+            or (draft.paid_amount == 0 and evidence.is_credit)
+        )
+    ):
+        grounded.paid_amount = draft.paid_amount
     if evidence.vague_item:
         grounded.item = None
         grounded.vague_item = True
@@ -367,6 +398,9 @@ def decide(
 
     _apply_unit_total(draft)
     _apply_discount(draft, evidence)
+    payment_clarification = _reconcile_sale_payment(draft, evidence)
+    if payment_clarification is not None:
+        return payment_clarification
     missing = collect_missing(draft, evidence)
     if missing:
         options: list[str] | None = None
@@ -489,6 +523,17 @@ def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
             missing.append("amount_scope")
         if "amount_scope" not in missing and not _amount_is_known(draft, evidence, scope, missing):
             missing.append("amount")
+        if event == "sale":
+            unpaid_pending = (
+                draft.is_credit
+                or evidence.owes_rest
+                or (
+                    draft.paid_amount is not None
+                    and (draft.amount is None or draft.paid_amount < draft.amount)
+                )
+            )
+            if unpaid_pending and not (draft.customer and draft.customer.strip()):
+                missing.append("customer")
 
     if event == "expense":
         if not draft.description:
@@ -505,6 +550,11 @@ def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
             missing.append("amount")
         if draft.direction not in {"owed_to_business", "owed_by_business"}:
             missing.append("direction")
+    if event == "debt_payment":
+        if not (draft.customer and draft.customer.strip()):
+            missing.append("customer")
+        if draft.amount is None or draft.amount <= 0 or evidence.negative_amount:
+            missing.append("amount")
     if event == "inventory_adjustment" and not draft.reason:
         missing.append("reason")
     if evidence.relative_date or evidence.date_invalid:
@@ -622,13 +672,84 @@ def _amount_is_known(
     return draft.amount is not None and draft.amount > 0
 
 
+def _reconcile_sale_payment(
+    draft: Draft,
+    evidence: Evidence,
+) -> ClarificationResult | None:
+    """Validate partial-payment / credit math on sales and clarify mismatches."""
+    if draft.event_type != "sale":
+        return None
+    if evidence.credit_payment_invalid:
+        return ClarificationResult(
+            type="clarification",
+            question="Please provide valid paid and owed amounts for the sale.",
+            missing_fields=["amount"],
+        )
+    if draft.amount is None or draft.amount <= 0:
+        return None
+    currency = draft.currency or "ETB"
+    total = draft.amount
+    if draft.paid_amount is not None and draft.owed_amount is not None:
+        if draft.paid_amount < 0 or draft.owed_amount < 0:
+            return ClarificationResult(
+                type="clarification",
+                question="Please provide valid non-negative paid and owed amounts.",
+                missing_fields=["amount"],
+            )
+        if draft.paid_amount + draft.owed_amount != total:
+            paid_s = to_json_number(draft.paid_amount)
+            owed_s = to_json_number(draft.owed_amount)
+            sum_s = to_json_number(draft.paid_amount + draft.owed_amount)
+            total_s = to_json_number(total)
+            return ClarificationResult(
+                type="clarification",
+                question=(
+                    f"{paid_s} paid plus {owed_s} owed equals {sum_s} {currency}, "
+                    f"which does not match the {total_s} {currency} total. "
+                    "How much was paid and how much is still owed?"
+                ),
+                missing_fields=["amount"],
+            )
+        return None
+    if draft.paid_amount is not None:
+        if draft.paid_amount < 0 or draft.paid_amount > total:
+            paid_s = to_json_number(draft.paid_amount)
+            total_s = to_json_number(total)
+            return ClarificationResult(
+                type="clarification",
+                question=(
+                    f"The amount paid ({paid_s} {currency}) cannot exceed the "
+                    f"{total_s} {currency} total. How much was paid?"
+                ),
+                missing_fields=["amount"],
+            )
+        return None
+    if draft.owed_amount is not None:
+        if draft.owed_amount < 0 or draft.owed_amount > total:
+            owed_s = to_json_number(draft.owed_amount)
+            total_s = to_json_number(total)
+            return ClarificationResult(
+                type="clarification",
+                question=(
+                    f"The amount owed ({owed_s} {currency}) cannot exceed the "
+                    f"{total_s} {currency} total. How much was paid and how much is owed?"
+                ),
+                missing_fields=["amount"],
+            )
+        draft.paid_amount = total - draft.owed_amount
+        return None
+    if draft.is_credit:
+        draft.paid_amount = Decimal(0)
+    return None
+
+
 def _public_data(draft: Draft) -> dict[str, object]:
     event = draft.event_type
     data: dict[str, object] = {}
     if event in {"sale", "purchase", "inventory_adjustment"}:
         data["item"] = draft.item
         data["quantity"] = to_json_number(draft.quantity) if draft.quantity is not None else None
-    if event in {"sale", "purchase", "expense", "customer_debt"}:
+    if event in {"sale", "purchase", "expense", "customer_debt", "debt_payment"}:
         data["amount"] = to_json_number(draft.amount) if draft.amount is not None else None
     if event == "expense":
         data["description"] = draft.description
@@ -639,11 +760,22 @@ def _public_data(draft: Draft) -> dict[str, object]:
     if event == "customer_debt":
         data["customer"] = draft.customer
         data["direction"] = draft.direction
-    if event == "sale" and draft.customer:
+    if event == "debt_payment":
         data["customer"] = draft.customer
+        if draft.note:
+            data["note"] = draft.note
+    if event == "sale":
+        if draft.customer:
+            data["customer"] = draft.customer
+        if (
+            draft.paid_amount is not None
+            and draft.amount is not None
+            and draft.paid_amount < draft.amount
+        ):
+            data["paid_amount"] = to_json_number(draft.paid_amount)
     if event == "purchase" and draft.supplier:
         data["supplier"] = draft.supplier
-    if event in {"sale", "purchase", "expense", "customer_debt"}:
+    if event in {"sale", "purchase", "expense", "customer_debt", "debt_payment"}:
         data["currency"] = draft.currency or "ETB"
     if draft.date:
         data["date"] = draft.date
@@ -721,6 +853,8 @@ def _one_question(
                 return "Please provide a valid positive amount for the expense."
             if event == "customer_debt":
                 return "Please provide a valid positive amount for the debt."
+            if event == "debt_payment":
+                return "Please provide a valid positive amount for the payment."
             return "Please provide a valid positive price for the sale."
         if draft.discount_unclear or evidence.discount_unclear:
             if draft.discount_type is not None:
@@ -735,8 +869,23 @@ def _one_question(
             return "How much was the expense?"
         if event == "customer_debt":
             return _debt_amount_question(draft)
+        if event == "debt_payment":
+            if draft.customer:
+                return f"How much did {draft.customer} pay?"
+            return "How much was the payment?"
         return "How much was the sale?"
     if name == "customer":
+        if (
+            event == "sale"
+            and draft.amount is not None
+            and draft.paid_amount is not None
+            and draft.paid_amount < draft.amount
+        ):
+            unpaid = to_json_number(draft.amount - draft.paid_amount)
+            currency = draft.currency or "ETB"
+            return f"Who owes the remaining {unpaid} {currency}?"
+        if event == "debt_payment":
+            return "Who made the payment?"
         return "Who is the customer?"
     if name == "direction":
         if draft.customer:
@@ -849,6 +998,18 @@ def _sanitize_draft_numbers(draft: Draft) -> None:
         or draft.unit_price > MAX_AMOUNT
     ):
         draft.unit_price = None
+    if draft.paid_amount is not None and (
+        not draft.paid_amount.is_finite()
+        or draft.paid_amount < 0
+        or draft.paid_amount > MAX_AMOUNT
+    ):
+        draft.paid_amount = None
+    if draft.owed_amount is not None and (
+        not draft.owed_amount.is_finite()
+        or draft.owed_amount < 0
+        or draft.owed_amount > MAX_AMOUNT
+    ):
+        draft.owed_amount = None
 
 
 def _direction(value: str | None, text: str) -> str | None:

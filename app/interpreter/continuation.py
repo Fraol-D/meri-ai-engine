@@ -26,6 +26,7 @@ from app.interpreter.rules import (
     analyze,
 )
 from app.interpreter.units import UNIT_WORDS, canonical_item_key, is_unit_word
+from app.schemas.requests import RecentEvent
 
 # The production frontend posts one string. It has no context object.
 _FRONTEND_CONTINUATION_RE = re.compile(
@@ -77,7 +78,7 @@ _NEW_REQUEST_RE = re.compile(
     r"^(?:how\b|what(?:'s|s)?\b|who\b|where\b|when\b|which\b|why\b|"
     r"(?:did|do|have|am|is|are)\s+(?:i|we|you|there)\b|"
     r"(?:i|we)\s+(?:just\s+|have\s+|had\s+)?"
-    r"(?:sold|bought|spent|lost|found|owe|paid|purchased|stocked\s+in)\b|"
+    r"(?:sold|bought|spent|lost|found|owe|paid|repaid|settled|purchased|stocked\s+in)\b|"
     r"stock(?:ed|ing)?\s+in\b|"
     r"(?:record|add)\s+|"
     r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|"
@@ -151,7 +152,7 @@ _UNIT_CUES = {
 
 @dataclass(frozen=True)
 class Continuation:
-    """Original utterance and optional item context supplied by the caller."""
+    """Original utterance and optional item/event context supplied by the caller."""
 
     original_text: str = ""
     missing_fields: tuple[str, ...] = ()
@@ -159,6 +160,7 @@ class Continuation:
     known_items: tuple[str, ...] = ()
     recent_items: tuple[str, ...] = ()
     known_items_total: int | None = None
+    recent_event: RecentEvent | None = None
 
 
 @dataclass(frozen=True)
@@ -358,6 +360,10 @@ def _compose_single(
 
     if analyze(cleaned_answer).money is None:
         names = {field.strip().lower() for field in missing if field.strip()}
+        if "customer" in names:
+            attached_customer = _attach_customer(original, cleaned_answer)
+            if attached_customer is not None:
+                return _ComposeResult(attached_customer)
         if "item" in names:
             attached_item = _attach_item(original, cleaned_answer)
             if attached_item is not None:
@@ -711,6 +717,71 @@ _QTY_UNIT_RE = re.compile(
     rf"(?P<qty>{NUMBER_RE.pattern})\s+(?P<unit>{_UNIT_ALT})\b(?:\s+of\b)?",
     re.IGNORECASE,
 )
+
+
+_CUSTOMER_LEAD_RE = re.compile(
+    r"^(?:(?:it(?:'s|\s+(?:is|was))|that(?:'s|\s+(?:is|was))|"
+    r"(?:the\s+)?customer(?:\s+name)?\s*(?:is|was|:)|"
+    r"(?:his|her|their)\s+name\s+(?:is|was)|"
+    r"name\s*(?:is|was|:)|"
+    r"to|for|from)\s+)+",
+    re.IGNORECASE,
+)
+_CUSTOMER_PLACEHOLDER_RE = re.compile(
+    r"\b(?:(?:the|a)\s+)?(?:customer|client|buyer|someone|somebody|lady|man|woman)\b",
+    re.IGNORECASE,
+)
+_CUSTOMER_ANSWER_STOP = frozenset(
+    {
+        "customer",
+        "client",
+        "buyer",
+        "someone",
+        "somebody",
+        "him",
+        "her",
+        "them",
+        "he",
+        "she",
+        "they",
+        "me",
+        "us",
+        "i",
+        "we",
+        "yes",
+        "no",
+        "nope",
+        "unknown",
+        "none",
+        "nobody",
+    }
+)
+
+
+def _attach_customer(original: str, answer: str) -> str | None:
+    """Attach a clarified customer name into a pending credit sale or repayment."""
+    stripped = _CUSTOMER_LEAD_RE.sub("", answer.strip())
+    candidate = re.sub(r"\s+", " ", stripped).strip(" \t\r\n.,!?:;\"'")
+    if not candidate or len(candidate) > 80:
+        return None
+    if candidate.lower() in _CUSTOMER_ANSWER_STOP or candidate.lower() in VAGUE_ITEMS:
+        return None
+    if NUMBER_RE.search(candidate) is not None:
+        return None
+    if _SCOPE_ANSWER_RE.match(candidate) is not None:
+        return None
+    # Single or two-word name (Latin or Ethiopic).
+    tokens = candidate.split(" ")
+    if len(tokens) > 3:
+        return None
+    if _CUSTOMER_PLACEHOLDER_RE.search(original) is not None:
+        rewritten = _CUSTOMER_PLACEHOLDER_RE.sub(lambda _m: candidate, original, count=1)
+        return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+    orig_ev = analyze(original)
+    base = original.rstrip().rstrip(".!?")
+    if orig_ev.speech in {"debt_payment", "customer_debt"}:
+        return f"{candidate} {base}."
+    return f"{base} to {candidate}."
 
 
 def _attach_item(original: str, answer: str) -> str | None:

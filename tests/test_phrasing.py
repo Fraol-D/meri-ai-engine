@@ -146,12 +146,14 @@ def _interpret(
             "Abebe took 5 sodas on credit for 150 birr total",
             {
                 "type": "create_event",
-                "event_type": "customer_debt",
+                "event_type": "sale",
                 "data": {
-                    "customer": "Abebe",
-                    "direction": "owed_to_business",
+                    "item": "sodas",
+                    "quantity": 5,
                     "amount": 150,
                     "currency": "ETB",
+                    "customer": "Abebe",
+                    "paid_amount": 0,
                 },
             },
         ),
@@ -281,12 +283,14 @@ def test_credit_sale_without_scope_asks_scope_never_guesses() -> None:
     )
     assert total_res == {
         "type": "create_event",
-        "event_type": "customer_debt",
+        "event_type": "sale",
         "data": {
-            "customer": "Abebe",
-            "direction": "owed_to_business",
+            "item": "sodas",
+            "quantity": 5,
             "amount": 150,
             "currency": "ETB",
+            "customer": "Abebe",
+            "paid_amount": 0,
         },
     }
 
@@ -296,12 +300,14 @@ def test_credit_sale_without_scope_asks_scope_never_guesses() -> None:
     )
     assert each_res == {
         "type": "create_event",
-        "event_type": "customer_debt",
+        "event_type": "sale",
         "data": {
-            "customer": "Abebe",
-            "direction": "owed_to_business",
+            "item": "sodas",
+            "quantity": 5,
             "amount": 750,
             "currency": "ETB",
+            "customer": "Abebe",
+            "paid_amount": 0,
         },
     }
 
