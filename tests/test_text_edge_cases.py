@@ -15,6 +15,7 @@ def _run(
     text: str,
     *,
     known_items: list[str] | None = None,
+    recent_items: list[str] | None = None,
     continuation: Continuation | None = None,
 ) -> dict[str, object]:
     result = interpret_text(
@@ -23,6 +24,7 @@ def _run(
         provider=None,
         continuation=continuation,
         known_items=known_items,
+        recent_items=recent_items,
     )
     return result.model_dump(mode="json", exclude_none=True)
 
@@ -249,10 +251,147 @@ def test_amharic_number_words_and_known_items_matching(
     short_thousand = _run("ሁለት ሸሚዝ ሸጥኩ 6 ሺ ብር እያንዳንዱ")
     assert short_thousand["data"]["amount"] == 12000  # type: ignore[index]
 
-    # Does not invent translations when known_items only contains English "shirts".
-    unmatched = _run("ሁለት ሸሚዝ ሸጥኩ 6k ብር እያንዳንዱ", known_items=["shirts"])
+    # Does not map to a different good when known_items only contains "shirts".
+    unmatched = _run("ሁለት ቦርሳ ሸጥኩ 6k ብር እያንዳንዱ", known_items=["shirts"])
     assert unmatched["type"] == "clarification"
     assert unmatched["missing_fields"] == ["item"]
+
+
+def test_amharic_item_alias_resolves_sale_purchase_and_inventory() -> None:
+    # Live bug 1: Amharic sale matches English known_items "shirts".
+    sale = _run("ሁለት ሸሚዝ ሸጥኩ 6k ብር እያንዳንዱ", known_items=["shirts"])
+    assert sale == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "shirts",
+            "quantity": 2,
+            "amount": 12000,
+            "currency": "ETB",
+        },
+    }
+
+    # Live bug 2: Amharic purchase matches English known_items "shirts" without duplicating stock.
+    purchase = _run("ዛሬ 5 ሸሚዝ ገዛሁ each 300 birr", known_items=["shirts"])
+    assert purchase == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "shirts",
+            "quantity": 5,
+            "amount": 1500,
+            "currency": "ETB",
+        },
+    }
+
+    # Inventory adjustment resolves via known_items and recent_items, preserving spelling.
+    inv_known = _run("I damaged 2 ሸሚዝ", known_items=["shirts"])
+    assert inv_known == {
+        "type": "create_event",
+        "event_type": "inventory_adjustment",
+        "data": {
+            "item": "shirts",
+            "quantity": -2,
+            "reason": "damaged",
+        },
+    }
+
+    inv_recent = _run("I lost 3 ጫማዎች", recent_items=["Shoes"])
+    assert inv_recent == {
+        "type": "create_event",
+        "event_type": "inventory_adjustment",
+        "data": {
+            "item": "Shoes",
+            "quantity": -3,
+            "reason": "lost",
+        },
+    }
+
+
+def test_amharic_item_alias_plural_and_spelling_preservation() -> None:
+    plural_shirts = _run("ሁለት ሸሚዞች ሸጥኩ 6k ብር እያንዳንዱ", known_items=["Shirts", "Shoes"])
+    assert plural_shirts == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "Shirts",
+            "quantity": 2,
+            "amount": 12000,
+            "currency": "ETB",
+        },
+    }
+
+    plural_shoes = _run("ሶስት ጫማዎች ሸጥኩኝ 1.5k ብር በአንዱ", known_items=["shoe"])
+    assert plural_shoes == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "shoe",
+            "quantity": 3,
+            "amount": 4500,
+            "currency": "ETB",
+        },
+    }
+
+    trousers = _run("ሁለት ሱሪ ሸጥኩ 1000 ብር እያንዳንዱ", known_items=["Pants"])
+    assert trousers["type"] == "create_event"
+    assert trousers["data"]["item"] == "Pants"  # type: ignore[index]
+
+    pen_purchase = _run("ዛሬ 10 እስክሪብቶዎች ገዛሁ each 20 birr", known_items=["pens"])
+    assert pen_purchase == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "pens",
+            "quantity": 10,
+            "amount": 200,
+            "currency": "ETB",
+        },
+    }
+
+    # Exact Amharic match in stock takes precedence over English alias.
+    exact_amharic = _run("ሁለት ሸሚዝ ሸጥኩ 6k ብር እያንዳንዱ", known_items=["ሸሚዝ", "shirts"])
+    assert exact_amharic["type"] == "create_event"
+    assert exact_amharic["data"]["item"] == "ሸሚዝ"  # type: ignore[index]
+
+
+def test_amharic_item_alias_no_match_and_ambiguity_keep_existing_behavior() -> None:
+    # Different good in known_items: sale asks unknown-item clarification.
+    sale_no_match = _run("ሁለት ጫማ ሸጥኩ 6k ብር እያንዳንዱ", known_items=["shirts"])
+    assert sale_no_match == {
+        "type": "clarification",
+        "question": '"ጫማ" is not in your stock yet. Record it as a new item?',
+        "missing_fields": ["item"],
+        "options": ["New item: ጫማ", "shirts"],
+    }
+
+    # Different good in known_items: purchase creates with item as written.
+    purchase_no_match = _run("ዛሬ 5 ጫማ ገዛሁ each 300 birr", known_items=["shirts"])
+    assert purchase_no_match == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {
+            "item": "ጫማ",
+            "quantity": 5,
+            "amount": 1500,
+            "currency": "ETB",
+        },
+    }
+
+    # Unaliased Amharic word is never fuzzy-matched across languages.
+    unaliased = _run("ሁለት መጽሐፍ ሸጥኩ 500 ብር እያንዳንዱ", known_items=["books"])
+    assert unaliased["type"] == "clarification"
+    assert unaliased["missing_fields"] == ["item"]
+
+    # Never maps to a compound different good ("shoe laces" != "shoe").
+    different_good = _run("ሁለት ጫማ ሸጥኩ 500 ብር እያንዳንዱ", known_items=["shoe laces"])
+    assert different_good["type"] == "clarification"
+    assert different_good["missing_fields"] == ["item"]
+
+    # Ambiguous alias matching two distinct known items does not guess.
+    ambiguous = _run("ሁለት ሱሪ ሸጥኩ 1000 ብር እያንዳንዱ", known_items=["trousers", "pants"])
+    assert ambiguous["type"] == "clarification"
+    assert ambiguous["missing_fields"] == ["item"]
 
 
 def test_yesterday_resolves_deterministically_in_addis_ababa(
