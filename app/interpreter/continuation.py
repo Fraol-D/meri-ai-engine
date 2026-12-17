@@ -132,6 +132,7 @@ class Continuation:
     question: str | None = None
     known_items: tuple[str, ...] = ()
     recent_items: tuple[str, ...] = ()
+    known_items_total: int | None = None
 
 
 @dataclass(frozen=True)

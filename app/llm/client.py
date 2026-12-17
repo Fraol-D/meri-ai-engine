@@ -9,17 +9,33 @@ import random
 import re
 import time
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol, TypeVar
 
 import httpx
 from pydantic import ValidationError
 
 from app.interpreter.raw import LLMRaw
-from app.llm.errors import ProviderBadResponse, ProviderUnavailable
+from app.llm.errors import ProviderBadResponse, ProviderBusy, ProviderUnavailable
 
 logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _API_KEY_PARAM_RE = re.compile(r"(?i)([?&](?:api_?key|key)=)[^&\s\"']+")
+_RATE_LIMIT_TEXT_RE = re.compile(
+    r"\b(?:resource_exhausted|quota|rate[ _-]?limit(?:ed|ing)?|too many requests)\b",
+    re.IGNORECASE,
+)
+_RETRY_IN_TEXT_RE = re.compile(
+    r"(?:please\s+)?retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*"
+    r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)\b",
+    re.IGNORECASE,
+)
+_DURATION_STR_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*"
+    r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)?\s*$",
+    re.IGNORECASE,
+)
 
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.5)
@@ -126,6 +142,8 @@ class GeminiChatClient:
         try:
             exhausted_transient = False
             attempts_made = 0
+            all_rate_limited = True
+            retry_after_seconds: float | None = None
             for attempt in range(1, total_primary_attempts + 1):
                 remaining = deadline - self._monotonic()
                 if remaining <= 0 or (attempt > 1 and remaining < MIN_ATTEMPT_TIMEOUT_SECONDS):
@@ -150,7 +168,14 @@ class GeminiChatClient:
                     )
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    transient = _is_transient_error(exc)
+                    rate_limited = _is_rate_limit_error(exc)
+                    if rate_limited:
+                        extracted_delay = _extract_retry_after_seconds(exc)
+                        if extracted_delay is not None:
+                            retry_after_seconds = extracted_delay
+                    else:
+                        all_rate_limited = False
+                    transient = rate_limited or _is_transient_error(exc)
                     has_more_primary = attempt < total_primary_attempts
                     delay = (
                         self._retry_delay(attempt - 1) if (transient and has_more_primary) else 0.0
@@ -193,7 +218,8 @@ class GeminiChatClient:
                 remaining = deadline - self._monotonic()
                 if remaining >= MIN_ATTEMPT_TIMEOUT_SECONDS:
                     attempt_timeout = self._attempt_timeout(remaining)
-                    fallback_attempt = attempts_made + 1
+                    attempts_made += 1
+                    fallback_attempt = attempts_made
                     logger.info(
                         "Trying Gemini fallback model: primary=%s fallback=%s timeout=%.2fs",
                         self._model,
@@ -210,12 +236,21 @@ class GeminiChatClient:
                         )
                         raise
                     except Exception as exc:  # noqa: BLE001
+                        rate_limited = _is_rate_limit_error(exc)
+                        if rate_limited:
+                            extracted_delay = _extract_retry_after_seconds(exc)
+                            if extracted_delay is not None:
+                                retry_after_seconds = extracted_delay
+                        else:
+                            all_rate_limited = False
                         self._log_failure(
                             exc,
                             model=self._fallback_model,
                             attempt=fallback_attempt,
                             will_continue=False,
                         )
+                        if attempts_made > 0 and all_rate_limited:
+                            raise ProviderBusy(retry_after_seconds) from None
                         raise ProviderUnavailable() from None
 
                     logger.info(
@@ -225,6 +260,8 @@ class GeminiChatClient:
                     )
                     return result
 
+            if attempts_made > 0 and all_rate_limited:
+                raise ProviderBusy(retry_after_seconds) from None
             raise ProviderUnavailable() from None
         finally:
             if sdk_client is not None:
@@ -448,9 +485,193 @@ def _sanitize_message(exc: Exception, api_key: str) -> str:
     return text or "(no message)"
 
 
+def _extract_status_text(exc: Exception) -> str | None:
+    status = getattr(exc, "status", None)
+    if isinstance(status, str) and status.strip():
+        return status.strip()
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        for candidate in (
+            details.get("status"),
+            details.get("error", {}).get("status")
+            if isinstance(details.get("error"), dict)
+            else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return None
+
+
+def _iter_error_texts(exc: Exception) -> list[str]:
+    texts: list[str] = []
+    raw_message = getattr(exc, "message", None)
+    if isinstance(raw_message, str) and raw_message.strip():
+        texts.append(raw_message)
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        error_obj = details.get("error")
+        for container in (error_obj, details):
+            if not isinstance(container, dict):
+                continue
+            msg = container.get("message")
+            if isinstance(msg, str) and msg.strip():
+                texts.append(msg)
+            nested = container.get("details")
+            if isinstance(nested, list):
+                for entry in nested:
+                    if isinstance(entry, dict):
+                        for key in ("reason", "message"):
+                            val = entry.get(key)
+                            if isinstance(val, str) and val.strip():
+                                texts.append(val)
+    exc_text = str(exc)
+    if exc_text.strip():
+        texts.append(exc_text)
+    return texts
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(
+        exc,
+        (
+            ProviderBadResponse,
+            ProviderUnavailable,
+            ValidationError,
+            ValueError,
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return False
+
+    code = _extract_status_code(exc)
+    if code == 429:
+        return True
+    if code is not None and 500 <= code < 600:
+        return False
+
+    status_text = _extract_status_text(exc)
+    if status_text and status_text.upper() == "RESOURCE_EXHAUSTED":
+        return True
+
+    if code in {400, 401, 404}:
+        return False
+
+    return any(_RATE_LIMIT_TEXT_RE.search(text) is not None for text in _iter_error_texts(exc))
+
+
+def _unit_to_seconds(value: float, unit: str | None) -> float:
+    if not unit:
+        return value
+    lowered = unit.lower()
+    if lowered.startswith("ms") or lowered.startswith("millisecond"):
+        return value / 1000.0
+    if lowered.startswith("m"):
+        return value * 60.0
+    return value
+
+
+def _parse_retry_delay(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return float(value) if value >= 0 else None
+    if isinstance(value, dict):
+        if "seconds" in value or "nanos" in value:
+            sec = value.get("seconds", 0)
+            nanos = value.get("nanos", 0)
+            if isinstance(sec, bool) or isinstance(nanos, bool):
+                return None
+            try:
+                total = float(sec) + float(nanos) / 1_000_000_000.0
+            except (TypeError, ValueError):
+                return None
+            if math.isfinite(total) and total >= 0:
+                return total
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        match = _DURATION_STR_RE.match(stripped)
+        if match is not None:
+            amount = float(match.group(1))
+            if not math.isfinite(amount) or amount < 0:
+                return None
+            return _unit_to_seconds(amount, match.group(2))
+        try:
+            dt = parsedate_to_datetime(stripped)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, delta)
+    return None
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    for attr in ("retry_after_seconds", "retry_after"):
+        parsed = _parse_retry_delay(getattr(exc, attr, None))
+        if parsed is not None:
+            return parsed
+
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is not None and hasattr(headers, "items"):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == "retry-after":
+                parsed = _parse_retry_delay(value)
+                if parsed is not None:
+                    return parsed
+
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        containers: list[dict[str, Any]] = []
+        error_obj = details.get("error")
+        if isinstance(error_obj, dict):
+            containers.append(error_obj)
+        containers.append(details)
+        for container in containers:
+            nested = container.get("details")
+            if isinstance(nested, list):
+                for entry in nested:
+                    if isinstance(entry, dict):
+                        for key in (
+                            "retryDelay",
+                            "retry_delay",
+                            "retry_after_seconds",
+                            "retry_after",
+                        ):
+                            parsed = _parse_retry_delay(entry.get(key))
+                            if parsed is not None:
+                                return parsed
+            for key in ("retryDelay", "retry_delay", "retry_after_seconds", "retry_after"):
+                parsed = _parse_retry_delay(container.get(key))
+                if parsed is not None:
+                    return parsed
+
+    for text in _iter_error_texts(exc):
+        match = _RETRY_IN_TEXT_RE.search(text)
+        if match is not None:
+            amount = float(match.group(1))
+            if math.isfinite(amount) and amount >= 0:
+                return _unit_to_seconds(amount, match.group(2))
+    return None
+
+
 def _is_transient_error(exc: Exception) -> bool:
     if isinstance(exc, (ProviderBadResponse, ProviderUnavailable, ValidationError, ValueError)):
         return False
+    if _is_rate_limit_error(exc):
+        return True
     if isinstance(
         exc,
         (

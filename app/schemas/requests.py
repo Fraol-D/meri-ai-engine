@@ -6,7 +6,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.interpreter.units import MAX_KNOWN_ITEMS, MAX_RECENT_ITEMS, sanitize_context_items
+from app.interpreter.units import (
+    MAX_KNOWN_ITEMS,
+    MAX_RECENT_ITEMS,
+    normalize_known_items_total,
+    sanitize_context_items,
+)
 
 
 class PreviousResult(BaseModel):
@@ -28,6 +33,7 @@ class InterpretContext(BaseModel):
     previous_result: PreviousResult | None = None
     known_items: list[str] = Field(default_factory=list)
     recent_items: list[str] = Field(default_factory=list)
+    known_items_total: int | None = None
 
     @field_validator("known_items", mode="before")
     @classmethod
@@ -46,6 +52,11 @@ class InterpretContext(BaseModel):
         if not isinstance(value, (list, tuple)):
             return value
         return sanitize_context_items(value, max_entries=MAX_RECENT_ITEMS)
+
+    @field_validator("known_items_total", mode="before")
+    @classmethod
+    def validate_known_items_total(cls, value: object) -> int | None:
+        return normalize_known_items_total(value)
 
 
 class InterpretRequest(BaseModel):

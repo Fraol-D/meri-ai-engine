@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from difflib import SequenceMatcher
 
 MAX_KNOWN_ITEMS = 200
 MAX_RECENT_ITEMS = 20
@@ -150,6 +151,129 @@ def _singular_word(word: str) -> str:
     if len(word) > 2 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
         return word[:-1]
     return word
+
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+_CANDIDATE_STOPWORDS = frozenset({"a", "an", "and", "for", "in", "of", "on", "or", "the", "to"})
+_FUZZY_IGNORE_WORDS = UNIT_WORDS | frozenset(
+    {
+        "about",
+        "after",
+        "all",
+        "amount",
+        "and",
+        "apiece",
+        "been",
+        "birr",
+        "bought",
+        "broke",
+        "broken",
+        "buy",
+        "cost",
+        "costing",
+        "damaged",
+        "dollar",
+        "dollars",
+        "each",
+        "etb",
+        "euro",
+        "euros",
+        "for",
+        "found",
+        "from",
+        "have",
+        "just",
+        "less",
+        "lost",
+        "many",
+        "more",
+        "much",
+        "paid",
+        "per",
+        "pound",
+        "pounds",
+        "price",
+        "prices",
+        "sell",
+        "sold",
+        "some",
+        "spent",
+        "stock",
+        "stocked",
+        "that",
+        "the",
+        "this",
+        "today",
+        "total",
+        "usd",
+        "very",
+        "were",
+        "with",
+        "yesterday",
+    }
+)
+
+
+def normalize_known_items_total(value: object) -> int | None:
+    """Accept a non-negative integer total; ignore invalid values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    return None
+
+
+def _tokens_match(cand_token: str, text_token: str) -> bool:
+    if text_token == cand_token:
+        return True
+    cand_sing = _singular_word(cand_token)
+    text_sing = _singular_word(text_token)
+    if cand_sing == text_sing:
+        return True
+    if (
+        text_token in _FUZZY_IGNORE_WORDS
+        or text_sing in _FUZZY_IGNORE_WORDS
+        or text_token.isdigit()
+        or cand_token.isdigit()
+    ):
+        return False
+    if len(cand_token) < 4 or len(text_token) < 4:
+        return False
+    for a in (cand_token, cand_sing):
+        for b in (text_token, text_sing):
+            if len(a) >= 4 and len(b) >= 4 and SequenceMatcher(None, a, b).ratio() >= 0.8:
+                return True
+    return False
+
+
+def candidate_matches_text(candidate: str, text: str) -> bool:
+    """Return True when candidate is explicitly mentioned or fuzzily matched in text."""
+    if not candidate or not text:
+        return False
+    text_tokens = _WORD_RE.findall(text.lower())
+    if not text_tokens:
+        return False
+    cand_tokens = _WORD_RE.findall(candidate.lower())
+    if not cand_tokens:
+        return False
+    significant = [token for token in cand_tokens if token not in _CANDIDATE_STOPWORDS]
+    if not significant:
+        significant = cand_tokens
+    if all(any(_tokens_match(ct, tt) for tt in text_tokens) for ct in significant):
+        return True
+    if len(significant) > 1:
+        text_exact = set(text_tokens) | {_singular_word(t) for t in text_tokens}
+        for ct in significant:
+            ct_sing = _singular_word(ct)
+            if (
+                len(ct) >= 3
+                and not ct.isdigit()
+                and ct not in _FUZZY_IGNORE_WORDS
+                and ct_sing not in _FUZZY_IGNORE_WORDS
+                and (ct in text_exact or ct_sing in text_exact)
+            ):
+                return True
+    return False
 
 
 def build_item_candidates(

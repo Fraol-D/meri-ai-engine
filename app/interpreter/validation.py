@@ -27,9 +27,12 @@ from app.interpreter.rules import (
 from app.interpreter.units import (
     MAX_ITEM_OPTIONS,
     build_item_candidates,
+    candidate_matches_text,
     is_unit_word,
+    normalize_known_items_total,
     strip_unit_from_item,
 )
+from app.llm.errors import BUSY_MESSAGE, clamp_retry_after
 from app.schemas.responses import (
     ClarificationResult,
     CreateEventResult,
@@ -52,6 +55,16 @@ _ORDER = [
 ]
 _EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt"}
 _PHRASE_LIMIT = 80
+
+
+def busy_clarification(retry_after_seconds: int | float | None = None) -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question=BUSY_MESSAGE,
+        missing_fields=[],
+        reply_kind="busy",
+        retry_after_seconds=clamp_retry_after(retry_after_seconds),
+    )
 
 
 def unknown_clarification() -> ClarificationResult:
@@ -174,6 +187,7 @@ def finalize(
     *,
     known_items: Sequence[str] = (),
     recent_items: Sequence[str] = (),
+    known_items_total: int | None = None,
 ) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
@@ -191,7 +205,13 @@ def finalize(
         grounded = ground_unrecognized(draft, evidence, text)
         if grounded.kind == "query":
             return QueryResult(type="query", query=text.strip())
-    return decide(grounded, evidence, known_items=known_items, recent_items=recent_items)
+    return decide(
+        grounded,
+        evidence,
+        known_items=known_items,
+        recent_items=recent_items,
+        known_items_total=known_items_total,
+    )
 
 
 def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
@@ -262,6 +282,7 @@ def decide(
     *,
     known_items: Sequence[str] = (),
     recent_items: Sequence[str] = (),
+    known_items_total: int | None = None,
 ) -> InterpretationResult:
     _sanitize_draft_numbers(draft)
     _sanitize_draft_item(draft)
@@ -281,6 +302,7 @@ def decide(
             missing_fields=["amount"],
         )
 
+    normalized_total = normalize_known_items_total(known_items_total)
     item_candidates: list[str] = []
     if (
         draft.event_type in {"sale", "purchase", "inventory_adjustment"}
@@ -288,7 +310,11 @@ def decide(
         and not draft.vague_item
     ):
         item_candidates = build_item_candidates(recent_items, known_items)
-        if len(item_candidates) == 1:
+        if len(item_candidates) == 1 and (
+            normalized_total is None
+            or normalized_total <= 1
+            or candidate_matches_text(item_candidates[0], evidence.original)
+        ):
             draft.item = item_candidates[0]
 
     _apply_unit_total(draft)
@@ -298,7 +324,7 @@ def decide(
         item_options: list[str] | None = None
         if "amount_scope" in missing:
             options = ["Total", "Each"]
-        elif "item" in missing and len(item_candidates) > 1:
+        elif "item" in missing and item_candidates:
             item_options = item_candidates[:MAX_ITEM_OPTIONS]
             options = item_options
         return ClarificationResult(
@@ -387,9 +413,14 @@ def build_question(
             return question
         return f"{question} {_join_parts(extras, draft, evidence, item, item_options=item_options)}"
 
-    if names == {"item", "quantity", "amount"} and not item_options and event == "sale":
+    has_multi_item_options = bool(item_options and len(item_options) > 1)
+    if names == {"item", "quantity", "amount"} and not has_multi_item_options and event == "sale":
         return "What did you sell, how many, and for how much?"
-    if names == {"item", "quantity", "amount"} and not item_options and event == "purchase":
+    if (
+        names == {"item", "quantity", "amount"}
+        and not has_multi_item_options
+        and event == "purchase"
+    ):
         return "What did you buy, how many, and for how much?"
     if names == {"quantity", "amount"} and event == "sale":
         return f"How many {item} did you sell, and for how much?"
