@@ -121,4 +121,5 @@ def interpret_text(
         known_items=effective_known,
         recent_items=effective_recent,
         known_items_total=effective_known_total,
+        confirmed_new_item=resolved.confirmed_new_item,
     )

@@ -25,7 +25,7 @@ from app.interpreter.rules import (
     _parse_number,
     analyze,
 )
-from app.interpreter.units import UNIT_WORDS, is_unit_word
+from app.interpreter.units import UNIT_WORDS, canonical_item_key, is_unit_word
 
 # The production frontend posts one string. It has no context object.
 _FRONTEND_CONTINUATION_RE = re.compile(
@@ -97,6 +97,24 @@ _LEADING_PRICE_RE = re.compile(
     r"for|at)\s+)",
     re.IGNORECASE,
 )
+_NEW_ITEM_PREFIX_RE = re.compile(
+    r"^new\s+item\s*:\s*(?P<item>.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONFIRM_NEW_ITEM_RE = re.compile(
+    r"^(?:"
+    r"(?:yes|yeah|yep|sure|ok|okay)"
+    r"(?:[\s,!.:]+(?:(?:it(?:'s|\s+is)\s+(?:a\s+)?)?new(?:\s+item)?|"
+    r"(?:record|add)(?:\s+it)?\s+as\s+(?:a\s+)?new(?:\s+item)?))?|"
+    r"(?:it(?:'s|\s+is)\s+(?:a\s+)?)?new(?:\s+item)?|"
+    r"(?:record|add)(?:\s+it)?\s+as\s+(?:a\s+)?new(?:\s+item)?"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_UNKNOWN_ITEM_QUESTION_RES = (
+    re.compile(r'I don\'t see "(?P<item>[^"]+)" in your stock', re.IGNORECASE),
+    re.compile(r'^"(?P<item>[^"]+)" is not in your stock yet', re.IGNORECASE),
+)
 _TOTAL_CUES = {
     "total",
     "the total",
@@ -143,6 +161,7 @@ class ResolvedUtterance:
     unresolved_correction: bool = False
     ambiguous_number: str | None = None
     unrelated_message: bool = False
+    confirmed_new_item: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +170,7 @@ class _ComposeResult:
     unresolved: bool = False
     ambiguous_number: str | None = None
     unrelated: bool = False
+    confirmed_new_item: str | None = None
 
 
 @dataclass(frozen=True)
@@ -200,6 +220,7 @@ def resolve_utterance(text: str, continuation: Continuation | None = None) -> Re
         revised.text,
         unresolved_correction=revised.unresolved,
         ambiguous_number=revised.ambiguous_number,
+        confirmed_new_item=composed.confirmed_new_item,
     )
 
 
@@ -270,21 +291,30 @@ def _compose(
     parts = _split_answer_parts(answer)
     if len(parts) > 1:
         current = original
+        confirmed_new_item: str | None = None
         last_index = len(parts) - 1
         for index, part in enumerate(parts):
             is_final = index == last_index
             part_missing = missing if is_final else ()
-            step = _compose_single(current, part, part_missing, is_final=is_final)
+            step = _compose_single(
+                current,
+                part,
+                part_missing,
+                is_final=is_final,
+                question=question if is_final else None,
+            )
             if step.unresolved or step.unrelated:
                 return step
             current = step.text
-        return _ComposeResult(current)
+            if step.confirmed_new_item:
+                confirmed_new_item = step.confirmed_new_item
+        return _ComposeResult(current, confirmed_new_item=confirmed_new_item)
 
-    result = _compose_single(original, answer, missing, is_final=True)
+    result = _compose_single(original, answer, missing, is_final=True, question=question)
     if not result.unresolved and not result.unrelated:
         recovered = _recover_missing_scope_qty(result.text, missing_set, question)
         if recovered != result.text:
-            return _ComposeResult(recovered)
+            return _ComposeResult(recovered, confirmed_new_item=result.confirmed_new_item)
     return result
 
 
@@ -294,7 +324,14 @@ def _compose_single(
     missing: tuple[str, ...],
     *,
     is_final: bool,
+    question: str | None = None,
 ) -> _ComposeResult:
+    names = {field.strip().lower() for field in missing if field.strip()}
+    if "item" in names:
+        item_reply = _handle_item_clarification_answer(original, answer, question=question)
+        if item_reply is not None:
+            return item_reply
+
     cleaned_answer = _strip_polite_prefix(answer)
     scope = _SCOPE_ANSWER_RE.match(cleaned_answer)
     if scope is not None:
@@ -694,3 +731,109 @@ def _attach_item(original: str, answer: str) -> str | None:
             rewritten = pattern.sub(f"\\1 {candidate}", original, count=1)
             return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
     return None
+
+
+def _extract_unknown_item_from_question(question: str | None) -> str | None:
+    if not question:
+        return None
+    stripped = question.strip()
+    for pattern in _UNKNOWN_ITEM_QUESTION_RES:
+        match = pattern.search(stripped)
+        if match is not None:
+            found = match.group("item").strip()
+            if found:
+                return found
+    return None
+
+
+def _clean_item_answer(value: str, *, allow_numbers: bool) -> str | None:
+    candidate = re.sub(r"\s+", " ", value).strip(" \t\r\n.,!?:;\"'")
+    if not candidate or len(candidate) > 80:
+        return None
+    if is_unit_word(candidate) or candidate.lower() in VAGUE_ITEMS:
+        return None
+    if not allow_numbers and NUMBER_RE.search(candidate) is not None:
+        return None
+    return candidate
+
+
+def _is_truncated_in_text(item: str, text: str) -> bool:
+    return (
+        re.search(rf"(?<!\w){re.escape(item)}(?:\.{{2,}}|…)", text, re.IGNORECASE)
+        is not None
+    )
+
+
+def _replace_item_in_text(original: str, old_item: str, new_item: str) -> str:
+    ellipsis_re = re.compile(
+        rf"(?<!\w){re.escape(old_item)}(?:\.{{2,}}|…)",
+        re.IGNORECASE,
+    )
+    if ellipsis_re.search(original) is not None:
+        return ellipsis_re.sub(lambda _m: new_item, original, count=1)
+    exact_re = re.compile(rf"(?<!\w){re.escape(old_item)}(?!\w)", re.IGNORECASE)
+    if exact_re.search(original) is not None:
+        return exact_re.sub(lambda _m: new_item, original, count=1)
+    return original
+
+
+def _handle_item_clarification_answer(
+    original: str,
+    answer: str,
+    *,
+    question: str | None = None,
+) -> _ComposeResult | None:
+    raw = answer.strip()
+    if not raw:
+        return None
+    orig_ev = analyze(original)
+    question_item = _extract_unknown_item_from_question(question)
+    original_item = orig_ev.item or question_item
+    is_truncated = bool(original_item and _is_truncated_in_text(original_item, original))
+
+    new_item_match = _NEW_ITEM_PREFIX_RE.match(raw)
+    if new_item_match is not None:
+        new_item = _clean_item_answer(new_item_match.group("item"), allow_numbers=True)
+        if not new_item:
+            return None
+        if original_item:
+            rewritten = _replace_item_in_text(original, original_item, new_item)
+            return _ComposeResult(rewritten, confirmed_new_item=new_item)
+        attached = _attach_item(original, new_item)
+        if attached is not None:
+            return _ComposeResult(attached, confirmed_new_item=new_item)
+        return None
+
+    if not original_item or (
+        orig_ev.speech not in {"sale", "purchase", "inventory_adjustment"}
+        and question_item is None
+    ):
+        return None
+
+    if not is_truncated and _CONFIRM_NEW_ITEM_RE.match(raw) is not None:
+        return _ComposeResult(original, confirmed_new_item=original_item)
+
+    cleaned = _strip_polite_prefix(raw)
+    if (
+        _SCOPE_ANSWER_RE.match(cleaned) is not None
+        or _BARE_NUMBER_RE.match(cleaned) is not None
+        or analyze(cleaned).money is not None
+    ):
+        return None
+
+    candidate = _clean_item_answer(cleaned, allow_numbers=False)
+    if candidate is None:
+        if not is_truncated:
+            exact_with_num = _clean_item_answer(cleaned, allow_numbers=True)
+            if (
+                exact_with_num is not None
+                and canonical_item_key(exact_with_num) == canonical_item_key(original_item)
+            ):
+                rewritten = _replace_item_in_text(original, original_item, exact_with_num)
+                return _ComposeResult(rewritten, confirmed_new_item=exact_with_num)
+        return None
+
+    rewritten = _replace_item_in_text(original, original_item, candidate)
+    if not is_truncated and canonical_item_key(candidate) == canonical_item_key(original_item):
+        return _ComposeResult(rewritten, confirmed_new_item=candidate)
+    return _ComposeResult(rewritten)

@@ -1000,6 +1000,9 @@ def _item_from_body(body: str) -> tuple[str | None, bool]:
             return None, True
         return stripped_item, False
     rest = _clean_phrase(lead.group("rest"))
+    rest = _strip_quantity_modifier(rest)
+    if not rest:
+        return None, False
     rest_item, _unit = strip_unit_from_item(rest, after_quantity=True)
     if not rest_item:
         return None, False
@@ -1024,6 +1027,22 @@ def _named_party(text: str, preposition: str) -> str | None:
     if name.lower() in STOP_NAMES:
         return None
     return name
+
+
+def _strip_quantity_modifier(rest: str) -> str:
+    """Strip quantifier modifiers like 'more' (or 'extra'/'additional' before a unit)."""
+    after_more = re.sub(r"^more\b\s*", "", rest, flags=re.IGNORECASE)
+    if after_more != rest:
+        return _clean_phrase(after_more)
+    after_extra = re.sub(r"^(?:extra|additional)\b\s*", "", rest, flags=re.IGNORECASE)
+    if after_extra != rest:
+        cleaned_extra = _clean_phrase(after_extra)
+        if not cleaned_extra:
+            return ""
+        stripped, _unit = strip_unit_from_item(cleaned_extra, after_quantity=True)
+        if not stripped:
+            return cleaned_extra
+    return rest
 
 
 def _clean_phrase(value: str) -> str:

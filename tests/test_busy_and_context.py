@@ -513,12 +513,25 @@ def test_known_items_total_0_autofills_single_candidate() -> None:
 
 def test_known_items_total_2_prevents_autofill_for_unmentioned_recent_item() -> None:
     http = TestClient(create_app(provider=None, transcriber=None))
-    result = _post_interpret(
+    # Change C: recent_items defaults to recent_items[0] even when known_items_total > 1
+    with_recent = _post_interpret(
         http,
         "I sold 5 pair each 6,000 birr",
         context={"recent_items": ["Shoes"], "known_items_total": 2},
     )
-    assert result == {
+    assert with_recent == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {"item": "Shoes", "quantity": 5, "amount": 30000, "currency": "ETB"},
+    }
+
+    # Without recent_items, known_items_total > 1 still prevents autofill
+    without_recent = _post_interpret(
+        http,
+        "I sold 5 pair each 6,000 birr",
+        context={"known_items": ["Shoes"], "known_items_total": 2},
+    )
+    assert without_recent == {
         "type": "clarification",
         "question": "Which item did you sell?",
         "missing_fields": ["item"],
@@ -598,18 +611,31 @@ def test_known_items_total_gt_1_autofills_when_candidate_fuzzily_matched_in_text
         "data": {"item": "Shoes", "quantity": 5, "amount": 30000, "currency": "ETB"},
     }
 
-    unmatched = interpret_text(
+    unmatched_known = interpret_text(
+        "Dispatched 5 pair for 6000 birr each.",
+        "en",
+        UnitReturningLLM(),
+        known_items=["Shoes"],
+        known_items_total=25,
+    ).model_dump(mode="json", exclude_none=True)
+    assert unmatched_known == {
+        "type": "clarification",
+        "question": "Which item did you sell?",
+        "missing_fields": ["item"],
+        "options": ["Shoes"],
+    }
+
+    with_recent = interpret_text(
         "Dispatched 5 pair for 6000 birr each.",
         "en",
         UnitReturningLLM(),
         recent_items=["Shoes"],
         known_items_total=25,
     ).model_dump(mode="json", exclude_none=True)
-    assert unmatched == {
-        "type": "clarification",
-        "question": "Which item did you sell?",
-        "missing_fields": ["item"],
-        "options": ["Shoes"],
+    assert with_recent == {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {"item": "Shoes", "quantity": 5, "amount": 30000, "currency": "ETB"},
     }
 
 
@@ -636,10 +662,11 @@ def test_invalid_known_items_total_is_ignored(bad_total: object) -> None:
 def test_known_items_total_2_clarifies_purchase_and_inventory_adjustment() -> None:
     http = TestClient(create_app(provider=None, transcriber=None))
 
+    # Without recent_items, known_items_total > 1 clarifies
     buy = _post_interpret(
         http,
         "I bought 4 cartons for 2,000 birr each",
-        context={"recent_items": ["Cooking Oil"], "known_items_total": 3},
+        context={"known_items": ["Cooking Oil"], "known_items_total": 3},
     )
     assert buy == {
         "type": "clarification",
@@ -651,11 +678,34 @@ def test_known_items_total_2_clarifies_purchase_and_inventory_adjustment() -> No
     adj = _post_interpret(
         http,
         "I damaged 2 pairs.",
-        context={"recent_items": ["Shoes"], "known_items_total": 4},
+        context={"known_items": ["Shoes"], "known_items_total": 4},
     )
     assert adj == {
         "type": "clarification",
         "question": "Which item changed?",
         "missing_fields": ["item"],
         "options": ["Shoes"],
+    }
+
+    # With recent_items, Change C defaults to recent_items[0]
+    buy_recent = _post_interpret(
+        http,
+        "I bought 4 cartons for 2,000 birr each",
+        context={"recent_items": ["Cooking Oil"], "known_items_total": 3},
+    )
+    assert buy_recent == {
+        "type": "create_event",
+        "event_type": "purchase",
+        "data": {"item": "Cooking Oil", "quantity": 4, "amount": 8000, "currency": "ETB"},
+    }
+
+    adj_recent = _post_interpret(
+        http,
+        "I damaged 2 pairs.",
+        context={"recent_items": ["Shoes"], "known_items_total": 4},
+    )
+    assert adj_recent == {
+        "type": "create_event",
+        "event_type": "inventory_adjustment",
+        "data": {"item": "Shoes", "quantity": -2, "reason": "damaged"},
     }
