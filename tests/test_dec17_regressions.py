@@ -293,13 +293,33 @@ def test_bug10_context_dedup_ordering_caps_and_sanitization() -> None:
     assert dedup_single["type"] == "create_event"
     assert dedup_single["data"]["item"] == "Shoes"  # type: ignore[index]
 
-    # More than 5 candidates -> capped at 5 options, recent_items first
-    many = _post(
+    # With recent_items present, unit-only sale defaults to recent_items[0] (Change C)
+    recent_wins = _post(
         client,
         "I sold 5 pair each 6,000 birr",
         context={
             "recent_items": ["Boots", "Sandals"],
             "known_items": ["sandal", "Shoes", "Socks", "Hats", "Belts", "Scarves"],
+        },
+    )
+    assert recent_wins["type"] == "create_event"
+    assert recent_wins["data"]["item"] == "Boots"  # type: ignore[index]
+
+    # More than 5 known candidates with no recent_items -> capped at 5 options
+    many = _post(
+        client,
+        "I sold 5 pair each 6,000 birr",
+        context={
+            "known_items": [
+                "Boots",
+                "Sandals",
+                "sandal",
+                "Shoes",
+                "Socks",
+                "Hats",
+                "Belts",
+                "Scarves",
+            ],
         },
     )
     assert many["type"] == "clarification"

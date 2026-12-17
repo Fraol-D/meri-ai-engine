@@ -10,6 +10,7 @@ from app.interpreter.corrections import replacement_clarification
 from app.interpreter.raw import Draft
 from app.interpreter.rules import analyze, draft_from_evidence
 from app.interpreter.validation import (
+    busy_clarification,
     chitchat_clarification,
     compound_request_clarification,
     finalize,
@@ -17,7 +18,7 @@ from app.interpreter.validation import (
     unknown_clarification,
     unsupported_profit_clarification,
 )
-from app.llm.errors import ProviderBadResponse, ProviderUnavailable
+from app.llm.errors import ProviderBadResponse, ProviderBusy, ProviderUnavailable
 from app.llm.provider import LLMProvider
 from app.schemas.responses import InterpretationResult
 
@@ -40,6 +41,7 @@ class InterpreterService:
         *,
         known_items: Sequence[str] | None = None,
         recent_items: Sequence[str] | None = None,
+        known_items_total: int | None = None,
     ) -> InterpretationResult:
         return interpret_text(
             text,
@@ -48,6 +50,7 @@ class InterpreterService:
             continuation,
             known_items=known_items,
             recent_items=recent_items,
+            known_items_total=known_items_total,
         )
 
 
@@ -59,6 +62,7 @@ def interpret_text(
     *,
     known_items: Sequence[str] | None = None,
     recent_items: Sequence[str] | None = None,
+    known_items_total: int | None = None,
 ) -> InterpretationResult:
     resolved = resolve_utterance(text, continuation)
     if resolved.unrelated_message:
@@ -81,6 +85,13 @@ def interpret_text(
             return targeted_unknown_clarification(evidence)
         try:
             draft = provider.interpret(cleaned, language)
+        except ProviderBusy as exc:
+            logger.warning(
+                "LLM provider rate-limited (%s); returning busy clarification (retry_after=%ds).",
+                type(exc).__name__,
+                exc.retry_after_seconds,
+            )
+            return busy_clarification(exc.retry_after_seconds)
         except (ProviderUnavailable, ProviderBadResponse) as exc:
             logger.warning(
                 "LLM provider failed (%s); falling back to deterministic clarification.",
@@ -99,9 +110,16 @@ def interpret_text(
         if recent_items is not None
         else (continuation.recent_items if continuation is not None else ())
     )
+    effective_known_total = (
+        known_items_total
+        if known_items_total is not None
+        else (continuation.known_items_total if continuation is not None else None)
+    )
     return finalize(
         draft,
         cleaned,
         known_items=effective_known,
         recent_items=effective_recent,
+        known_items_total=effective_known_total,
+        confirmed_new_item=resolved.confirmed_new_item,
     )

@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.interpreter.prompts import SYSTEM_PROMPT, user_prompt
 from app.interpreter.raw import Draft, LLMRaw, draft_from_llm
 from app.llm.client import DEFAULT_TOTAL_BUDGET_SECONDS, ChatClient, GeminiChatClient
-from app.llm.errors import ProviderBadResponse, ProviderUnavailable
+from app.llm.errors import ProviderBadResponse, ProviderBusy, ProviderUnavailable
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 
@@ -47,16 +47,23 @@ class GeminiProvider:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt(text, language)},
         ]
+        had_bad_response = False
         for _ in range(2):
             try:
                 payload = self._client.complete(messages)
+            except ProviderBusy:
+                if had_bad_response:
+                    raise ProviderUnavailable() from None
+                raise
             except ProviderUnavailable:
                 raise
             except ProviderBadResponse:
+                had_bad_response = True
                 continue
             try:
                 raw = payload if isinstance(payload, LLMRaw) else LLMRaw.model_validate(payload)
                 return draft_from_llm(raw)
             except (ValidationError, ValueError):
+                had_bad_response = True
                 continue
         raise ProviderBadResponse()

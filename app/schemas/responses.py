@@ -97,9 +97,10 @@ class ClarificationResult(BaseModel):
 
     type: Literal["clarification"]
     question: str = Field(min_length=1)
-    missing_fields: list[str] = Field(min_length=1)
+    missing_fields: list[str]
     options: list[str] | None = None
-    reply_kind: Literal["info"] | None = None
+    reply_kind: Literal["info", "busy"] | None = None
+    retry_after_seconds: int | None = Field(default=None, ge=5, le=300)
 
     @model_validator(mode="after")
     def question_is_user_facing(self) -> ClarificationResult:
@@ -107,6 +108,8 @@ class ClarificationResult(BaseModel):
         for term in _INTERNAL_TERMS:
             if term in lowered:
                 raise ValueError("clarification exposed an internal term")
+        if self.reply_kind != "busy" and len(self.missing_fields) == 0:
+            raise ValueError("clarification missing_fields must not be empty")
         if self.options is not None and len(self.options) == 0:
             raise ValueError("clarification options must not be empty")
         if "amount_scope" in self.missing_fields and not self.options:

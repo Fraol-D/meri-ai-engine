@@ -11,11 +11,17 @@ from fastapi.responses import JSONResponse
 
 from app.interpreter.continuation import Continuation
 from app.interpreter.service import EmptyUtterance, InterpreterService
-from app.interpreter.validation import unknown_clarification
-from app.llm.errors import ProviderBadResponse, ProviderUnavailable
+from app.interpreter.validation import busy_clarification, unknown_clarification
+from app.llm.errors import (
+    BUSY_MESSAGE,
+    ProviderBadResponse,
+    ProviderBusy,
+    ProviderUnavailable,
+    clamp_retry_after,
+)
 from app.llm.transcriber import AudioTranscriber
 from app.schemas.requests import InterpretRequest
-from app.schemas.responses import InterpretationResult, TranscribeResponse
+from app.schemas.responses import ClarificationResult, InterpretationResult, TranscribeResponse
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -50,6 +56,19 @@ def interpret(body: InterpretRequest, request: Request) -> JSONResponse:
         result = service.interpret(text, body.language, _continuation(body))
     except EmptyUtterance:
         raise HTTPException(status_code=422, detail="text must not be empty") from None
+    except ProviderBusy as exc:
+        retry_after = clamp_retry_after(exc.retry_after_seconds)
+        logger.warning(
+            "Provider rate-limited at route (%s); returning busy clarification (retry_after=%ds).",
+            type(exc).__name__,
+            retry_after,
+        )
+        busy = busy_clarification(retry_after)
+        return JSONResponse(
+            status_code=200,
+            content=busy.model_dump(mode="json", exclude_none=True),
+            headers={"Retry-After": str(busy.retry_after_seconds)},
+        )
     except (ProviderUnavailable, ProviderBadResponse) as exc:
         logger.warning(
             "Provider error reached route (%s); returning deterministic clarification.",
@@ -63,7 +82,18 @@ def interpret(body: InterpretRequest, request: Request) -> JSONResponse:
     except Exception as exc:
         logger.error("Unexpected interpretation failure: %s", type(exc).__name__)
         return JSONResponse(status_code=500, content={"detail": "Internal server error."})
-    return JSONResponse(status_code=200, content=result.model_dump(mode="json", exclude_none=True))
+    headers: dict[str, str] | None = None
+    if (
+        isinstance(result, ClarificationResult)
+        and result.reply_kind == "busy"
+        and result.retry_after_seconds is not None
+    ):
+        headers = {"Retry-After": str(result.retry_after_seconds)}
+    return JSONResponse(
+        status_code=200,
+        content=result.model_dump(mode="json", exclude_none=True),
+        headers=headers,
+    )
 
 
 @router.post("/transcribe", response_model=TranscribeResponse)
@@ -94,6 +124,22 @@ async def transcribe(
 
     try:
         text = await run_in_threadpool(transcriber.transcribe, audio_bytes, mime_type)
+    except ProviderBusy as exc:
+        retry_after = clamp_retry_after(exc.retry_after_seconds)
+        logger.warning(
+            "Transcription provider rate-limited (%s; retry_after=%ds).",
+            type(exc).__name__,
+            retry_after,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "provider_busy",
+                "message": BUSY_MESSAGE,
+                "retry_after_seconds": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
     except (ProviderUnavailable, ProviderBadResponse) as exc:
         logger.warning("Transcription provider unavailable (%s).", type(exc).__name__)
         return JSONResponse(status_code=503, content={"error": "transcription_unavailable"})
@@ -149,7 +195,8 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
     original_text = (context.original_text or "").strip()
     known_items = tuple(context.known_items)
     recent_items = tuple(context.recent_items)
-    if not original_text and not known_items and not recent_items:
+    known_items_total = context.known_items_total
+    if not original_text and not known_items and not recent_items and known_items_total is None:
         return None
     previous = context.previous_result
     missing = tuple(previous.missing_fields) if previous is not None else ()
@@ -164,4 +211,5 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
         question=question,
         known_items=known_items,
         recent_items=recent_items,
+        known_items_total=known_items_total,
     )

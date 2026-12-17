@@ -25,11 +25,19 @@ from app.interpreter.rules import (
     inventory_reason,
 )
 from app.interpreter.units import (
+    MAX_CLOSE_ITEM_MATCHES,
+    MAX_FALLBACK_ITEM_OPTIONS,
     MAX_ITEM_OPTIONS,
     build_item_candidates,
+    canonical_item_key,
+    find_close_item_matches,
+    find_exact_item_match,
     is_unit_word,
+    normalize_known_items_total,
     strip_unit_from_item,
+    text_candidate_matches,
 )
+from app.llm.errors import BUSY_MESSAGE, clamp_retry_after
 from app.schemas.responses import (
     ClarificationResult,
     CreateEventResult,
@@ -52,6 +60,16 @@ _ORDER = [
 ]
 _EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt"}
 _PHRASE_LIMIT = 80
+
+
+def busy_clarification(retry_after_seconds: int | float | None = None) -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question=BUSY_MESSAGE,
+        missing_fields=[],
+        reply_kind="busy",
+        retry_after_seconds=clamp_retry_after(retry_after_seconds),
+    )
 
 
 def unknown_clarification() -> ClarificationResult:
@@ -174,6 +192,8 @@ def finalize(
     *,
     known_items: Sequence[str] = (),
     recent_items: Sequence[str] = (),
+    known_items_total: int | None = None,
+    confirmed_new_item: str | None = None,
 ) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
@@ -191,7 +211,14 @@ def finalize(
         grounded = ground_unrecognized(draft, evidence, text)
         if grounded.kind == "query":
             return QueryResult(type="query", query=text.strip())
-    return decide(grounded, evidence, known_items=known_items, recent_items=recent_items)
+    return decide(
+        grounded,
+        evidence,
+        known_items=known_items,
+        recent_items=recent_items,
+        known_items_total=known_items_total,
+        confirmed_new_item=confirmed_new_item,
+    )
 
 
 def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
@@ -262,6 +289,8 @@ def decide(
     *,
     known_items: Sequence[str] = (),
     recent_items: Sequence[str] = (),
+    known_items_total: int | None = None,
+    confirmed_new_item: str | None = None,
 ) -> InterpretationResult:
     _sanitize_draft_numbers(draft)
     _sanitize_draft_item(draft)
@@ -281,15 +310,48 @@ def decide(
             missing_fields=["amount"],
         )
 
-    item_candidates: list[str] = []
+    normalized_total = normalize_known_items_total(known_items_total)
+    clean_recent = build_item_candidates(recent_items, ())
+    item_candidates = build_item_candidates(recent_items, known_items)
+    has_inventory_knowledge = normalized_total is not None or bool(item_candidates)
+
+    truncated_prefix: str | None = None
+    if (
+        draft.event_type in {"sale", "purchase", "inventory_adjustment"}
+        and draft.item
+        and not draft.vague_item
+        and not _is_confirmed_new_item(draft.item, confirmed_new_item)
+    ):
+        truncated_prefix = _extract_truncated_item_prefix(
+            draft.item,
+            evidence.original,
+            item_candidates,
+        )
+        if truncated_prefix is not None:
+            draft.item = None
+
+    ambiguous_matches: list[str] = []
     if (
         draft.event_type in {"sale", "purchase", "inventory_adjustment"}
         and not draft.item
         and not draft.vague_item
     ):
-        item_candidates = build_item_candidates(recent_items, known_items)
-        if len(item_candidates) == 1:
-            draft.item = item_candidates[0]
+        text_matches = text_candidate_matches(
+            item_candidates,
+            evidence.original,
+            truncated_prefix=truncated_prefix,
+        )
+        if len(text_matches) >= 2:
+            ambiguous_matches = text_matches
+        elif len(text_matches) == 1:
+            draft.item = text_matches[0]
+        elif truncated_prefix is None:
+            if clean_recent:
+                draft.item = clean_recent[0]
+            elif len(item_candidates) == 1 and (
+                normalized_total is None or normalized_total <= 1
+            ):
+                draft.item = item_candidates[0]
 
     _apply_unit_total(draft)
     missing = collect_missing(draft, evidence)
@@ -298,8 +360,9 @@ def decide(
         item_options: list[str] | None = None
         if "amount_scope" in missing:
             options = ["Total", "Each"]
-        elif "item" in missing and len(item_candidates) > 1:
-            item_options = item_candidates[:MAX_ITEM_OPTIONS]
+        elif "item" in missing and (ambiguous_matches or item_candidates):
+            source_options = ambiguous_matches if ambiguous_matches else item_candidates
+            item_options = source_options[:MAX_ITEM_OPTIONS]
             options = item_options
         return ClarificationResult(
             type="clarification",
@@ -313,10 +376,79 @@ def decide(
             question="What date should I use? Please give a specific date as YYYY-MM-DD.",
             missing_fields=["date"],
         )
+    if (
+        draft.event_type in {"sale", "inventory_adjustment"}
+        and draft.item
+        and has_inventory_knowledge
+        and not _is_confirmed_new_item(draft.item, confirmed_new_item)
+        and find_exact_item_match(draft.item, item_candidates) is None
+    ):
+        return _unknown_item_clarification(draft.item, item_candidates)
     return CreateEventResult(
         type="create_event",
         event_type=draft.event_type,  # type: ignore[arg-type]
         data=EventData(**_public_data(draft)),
+    )
+
+
+def _is_confirmed_new_item(item: str, confirmed_new_item: str | None) -> bool:
+    if not confirmed_new_item:
+        return False
+    return canonical_item_key(item) == canonical_item_key(confirmed_new_item)
+
+
+def _extract_truncated_item_prefix(
+    item: str,
+    original_text: str,
+    candidates: Sequence[str],
+) -> str | None:
+    cleaned = item.strip()
+    if not cleaned:
+        return None
+    has_ellipsis = (
+        re.search(rf"(?<!\w){re.escape(cleaned)}(?:\.{{2,}}|…)", original_text, re.IGNORECASE)
+        is not None
+    )
+    if has_ellipsis:
+        return cleaned
+    if (
+        len(cleaned) == 1
+        and cleaned.isalpha()
+        and find_exact_item_match(cleaned, candidates) is None
+    ):
+        prefix_hits = [
+            cand for cand in candidates if cand.lower().startswith(cleaned.lower())
+        ]
+        if len(prefix_hits) >= 2:
+            return cleaned
+    return None
+
+
+def _unknown_item_clarification(
+    named_item: str,
+    item_candidates: Sequence[str],
+) -> ClarificationResult:
+    new_option = f"New item: {named_item}"
+    close_matches = find_close_item_matches(
+        named_item,
+        item_candidates,
+        max_matches=MAX_CLOSE_ITEM_MATCHES,
+    )
+    if close_matches:
+        choices = _format_choice_list(close_matches)
+        question = (
+            f'I don\'t see "{named_item}" in your stock. '
+            f'Did you mean {choices}, or is "{named_item}" a new item?'
+        )
+        options = [*close_matches, new_option]
+    else:
+        question = f'"{named_item}" is not in your stock yet. Record it as a new item?'
+        options = [new_option, *item_candidates[:MAX_FALLBACK_ITEM_OPTIONS]]
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["item"],
+        options=options,
     )
 
 
@@ -387,9 +519,14 @@ def build_question(
             return question
         return f"{question} {_join_parts(extras, draft, evidence, item, item_options=item_options)}"
 
-    if names == {"item", "quantity", "amount"} and not item_options and event == "sale":
+    has_multi_item_options = bool(item_options and len(item_options) > 1)
+    if names == {"item", "quantity", "amount"} and not has_multi_item_options and event == "sale":
         return "What did you sell, how many, and for how much?"
-    if names == {"item", "quantity", "amount"} and not item_options and event == "purchase":
+    if (
+        names == {"item", "quantity", "amount"}
+        and not has_multi_item_options
+        and event == "purchase"
+    ):
         return "What did you buy, how many, and for how much?"
     if names == {"quantity", "amount"} and event == "sale":
         return f"How many {item} did you sell, and for how much?"
