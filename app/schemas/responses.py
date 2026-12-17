@@ -14,6 +14,7 @@ from app.interpreter.normalization import MAX_AMOUNT, MAX_QUANTITY
 
 EventType = Literal[
     "sale",
+    "sale_return",
     "expense",
     "purchase",
     "inventory_adjustment",
@@ -25,6 +26,7 @@ ChangeValue = int | float | str | None
 
 _REQUIRED: dict[str, set[str]] = {
     "sale": {"item", "quantity", "amount"},
+    "sale_return": {"item", "quantity", "amount"},
     "expense": {"description", "amount"},
     "purchase": {"item", "quantity", "amount"},
     "inventory_adjustment": {"item", "quantity", "reason"},
@@ -33,6 +35,7 @@ _REQUIRED: dict[str, set[str]] = {
 }
 _ALLOWED: dict[str, set[str]] = {
     "sale": {"item", "quantity", "amount", "currency", "customer", "paid_amount", "date"},
+    "sale_return": {"item", "quantity", "amount", "currency", "customer", "unit", "date"},
     "expense": {"description", "amount", "currency", "category", "date"},
     "purchase": {"item", "quantity", "amount", "currency", "supplier", "date"},
     "inventory_adjustment": {"item", "quantity", "reason", "date"},
@@ -50,6 +53,7 @@ _INTERNAL_TERMS = (
     "recent_event",
     "paid_amount",
     "debt_payment",
+    "sale_return",
     "vague_",
 )
 
@@ -62,6 +66,7 @@ class EventData(BaseModel):
     amount: int | float | None = None
     currency: str | None = None
     customer: str | None = None
+    unit: str | None = None
     paid_amount: int | float | None = None
     supplier: str | None = None
     description: str | None = None
@@ -197,9 +202,13 @@ def _check_ranges(event_type: str, data: EventData) -> None:
         raise ValueError("amount must be finite and within allowed limits")
     if data.paid_amount is not None and not _is_finite_within(data.paid_amount, MAX_AMOUNT):
         raise ValueError("paid_amount must be finite and within allowed limits")
-    if event_type in {"sale", "purchase"}:
+    if event_type in {"sale", "purchase", "sale_return"}:
+        if not (data.item and data.item.strip()):
+            raise ValueError(f"{event_type} item must not be empty")
         if data.quantity is None or data.quantity <= 0 or data.amount is None or data.amount <= 0:
-            raise ValueError("sale and purchase need a positive quantity and amount")
+            raise ValueError("sale, purchase, and return need a positive quantity and amount")
+        if data.unit is not None and not data.unit.strip():
+            raise ValueError("unit must not be blank")
         if event_type == "sale" and data.paid_amount is not None:
             paid = _to_decimal(data.paid_amount)
             total = _to_decimal(data.amount)

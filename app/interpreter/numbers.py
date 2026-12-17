@@ -37,6 +37,7 @@ WORD_NUMBERS: dict[str, int] = {
 }
 
 AMHARIC_NUMBERS: dict[str, int] = {
+    "ዜሮ": 0,
     "አንድ": 1,
     "ሁለት": 2,
     "ሶስት": 3,
@@ -117,7 +118,7 @@ _AM_UNDER_100 = rf"(?:{_AM_TENS}(?:\s+{_AM_UNIT})?|{_AM_TEEN}|{_AM_TEN_EXACT}|{_
 _AM_HUNDRED_PART = rf"(?:(?:{_AM_UNDER_100}\s+)?መቶ(?:\s+{_AM_UNDER_100})?)"
 _AM_UNDER_1000 = rf"(?:{_AM_HUNDRED_PART}|{_AM_UNDER_100})"
 _AM_THOUSAND_PART = rf"(?:(?:{_AM_UNDER_1000}\s+)?(?:ሺህ|ሺ))"
-_AM_COMPOUND = rf"(?:{_AM_THOUSAND_PART}(?:\s+{_AM_UNDER_1000})?|{_AM_UNDER_1000})"
+_AM_COMPOUND = rf"(?:{_AM_THOUSAND_PART}(?:\s+{_AM_UNDER_1000})?|{_AM_UNDER_1000}|ዜሮ)"
 _AM_WORD_EXPR = rf"(?<![{_WORD_CHAR}]){_AM_COMPOUND}(?![{_WORD_CHAR}])"
 
 NUMBER_EXPR = rf"(?:{_SIGNED_DIGIT_EXPR}|{_EN_WORD_EXPR}|{_AM_WORD_EXPR})"

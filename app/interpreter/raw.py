@@ -13,6 +13,7 @@ from app.interpreter.normalization import MAX_AMOUNT, MAX_QUANTITY
 
 EventTypeName = Literal[
     "sale",
+    "sale_return",
     "expense",
     "purchase",
     "inventory_adjustment",
@@ -39,6 +40,7 @@ class LLMRaw(BaseModel):
     amount_scope: AmountScope | None = None
     currency: str | None = None
     customer: str | None = None
+    unit: str | None = None
     supplier: str | None = None
     description: str | None = None
     category: str | None = None
@@ -56,6 +58,7 @@ class LLMRaw(BaseModel):
         "item",
         "currency",
         "customer",
+        "unit",
         "supplier",
         "description",
         "category",
@@ -131,6 +134,7 @@ class Draft:
     amount_scope: str | None = None
     currency: str | None = None
     customer: str | None = None
+    unit: str | None = None
     supplier: str | None = None
     description: str | None = None
     category: str | None = None
@@ -161,6 +165,7 @@ def draft_from_llm(raw: LLMRaw) -> Draft:
         amount_scope=raw.amount_scope,
         currency=raw.currency,
         customer=raw.customer,
+        unit=raw.unit,
         supplier=raw.supplier,
         description=raw.description,
         category=raw.category,

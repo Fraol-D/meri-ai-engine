@@ -384,7 +384,14 @@ def _base_event_data(recent: RecentEvent) -> dict[str, ChangeValue]:
         val = raw_dump.get(key)
         if val is not None:
             data[key] = val
-    if recent.event_type in {"sale", "purchase", "expense", "customer_debt", "debt_payment"}:
+    if recent.event_type in {
+        "sale",
+        "sale_return",
+        "purchase",
+        "expense",
+        "customer_debt",
+        "debt_payment",
+    }:
         if "currency" not in data:
             data["currency"] = "ETB"
     return data
@@ -572,11 +579,14 @@ def _apply_quantity_update(
             question="Please provide a valid quantity.",
             missing_fields=["quantity"],
         )
-    if recent.event_type in {"sale", "purchase"}:
+    if recent.event_type in {"sale", "purchase", "sale_return"}:
         if new_qty <= 0:
             return ClarificationResult(
                 type="clarification",
-                question="Please provide a valid positive quantity.",
+                question=(
+                    "Quantity must be greater than zero. "
+                    "Please provide a valid positive quantity."
+                ),
                 missing_fields=["quantity"],
             )
         new_amt = _recompute_amount_for_qty(recent, new_qty)
@@ -627,7 +637,7 @@ def _apply_unit_price_update(
             question="Please provide a valid positive price.",
             missing_fields=["amount"],
         )
-    if recent.event_type not in {"sale", "purchase"}:
+    if recent.event_type not in {"sale", "purchase", "sale_return"}:
         return ClarificationResult(
             type="clarification",
             question="What should the updated total amount be?",
@@ -705,6 +715,8 @@ def try_followup_correction(
     ):
         return None
     if _FULL_NEW_EVENT_START_RE.match(raw) is not None:
+        return None
+    if analyze(raw).speech == "sale_return":
         return None
 
     body, had_cue, had_am_suffix = _strip_followup_cues(raw)
@@ -817,7 +829,7 @@ def try_followup_correction(
             if TOTAL_RE.search(scope_raw) is not None:
                 return _apply_total_update(recent_event, val, cur_code)
             return _apply_unit_price_update(recent_event, val, cur_code)
-        if recent_event.event_type in {"sale", "purchase"}:
+        if recent_event.event_type in {"sale", "purchase", "sale_return"}:
             if recent_event.quantity == 1:
                 return _apply_total_update(recent_event, val, cur_code)
             if recent_event.unit_price is not None:
@@ -848,7 +860,7 @@ def try_followup_correction(
             if item_raw
             else None
         )
-        if recent_event.event_type in {"sale", "purchase"}:
+        if recent_event.event_type in {"sale", "purchase", "sale_return"}:
             eff_unit = _effective_unit_price(recent_event)
             old_qty = _dec(recent_event.quantity)
             old_amt = _dec(recent_event.amount)
@@ -949,12 +961,12 @@ def try_followup_correction(
         cur_raw = m_bare.groupdict().get("cur")
         cur_code = _parse_currency_opt(cur_raw)
         if cur_code is not None:
-            if recent_event.event_type in {"sale", "purchase"}:
+            if recent_event.event_type in {"sale", "purchase", "sale_return"}:
                 if recent_event.quantity == 1:
                     return _apply_total_update(recent_event, num_val, cur_code)
                 return _ambiguous_price_clarification(recent_event, num_val, cur_raw)
             return _apply_total_update(recent_event, num_val, cur_code)
-        if recent_event.event_type in {"sale", "purchase", "inventory_adjustment"}:
+        if recent_event.event_type in {"sale", "purchase", "sale_return", "inventory_adjustment"}:
             return _apply_quantity_update(recent_event, num_val)
         return _apply_total_update(recent_event, num_val)
 
@@ -979,7 +991,7 @@ def try_followup_correction(
             )
             if recent_event.event_type in {"customer_debt", "debt_payment"}:
                 return _finalize_update(recent_event, {"customer": entity})
-            if recent_event.event_type == "sale":
+            if recent_event.event_type in {"sale", "sale_return"}:
                 if item_match is not None or has_article:
                     target_item = item_match or entity
                     return _finalize_update(recent_event, {"item": target_item})
@@ -1032,11 +1044,14 @@ def build_update_from_llm_draft(
         return cleaned
 
     if "quantity" in allowed and draft.quantity is not None and _num_in_text(draft.quantity):
-        if recent_event.event_type in {"sale", "purchase"}:
+        if recent_event.event_type in {"sale", "purchase", "sale_return"}:
             if draft.quantity <= 0 or draft.quantity > MAX_QUANTITY:
                 return ClarificationResult(
                     type="clarification",
-                    question="Please provide a valid positive quantity.",
+                    question=(
+                        "Quantity must be greater than zero. "
+                        "Please provide a valid positive quantity."
+                    ),
                     missing_fields=["quantity"],
                 )
             updates["quantity"] = to_json_number(draft.quantity)
@@ -1054,7 +1069,7 @@ def build_update_from_llm_draft(
             updates["quantity"] = to_json_number(draft.quantity)
 
     if (
-        recent_event.event_type in {"sale", "purchase"}
+        recent_event.event_type in {"sale", "purchase", "sale_return"}
         and draft.unit_price is not None
         and _num_in_text(draft.unit_price)
         and draft.unit_price > 0

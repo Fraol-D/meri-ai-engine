@@ -76,7 +76,7 @@ _SCOPE_QUESTION_PARTS_RE = re.compile(
     r"^\s*Is\s+"
     r"(?P<price>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?"
     r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|ብር))?)"
-    r"\s+the\s+total\s+for\s+all\s+"
+    r"\s+the\s+total(?:\s+refund)?\s+for\s+all\s+"
     r"(?P<qty>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z\u1200-\u137F]+)\s+"
     r"(?P<item>.+?),\s+or\s+(?P=price)\s+per\s+",
     re.IGNORECASE,
@@ -90,7 +90,11 @@ _NEW_REQUEST_RE = re.compile(
     r"^(?:how\b|what(?:'s|s)?\b|who\b|where\b|when\b|which\b|why\b|"
     r"(?:did|do|have|am|is|are)\s+(?:i|we|you|there)\b|"
     r"(?:i|we)\s+(?:just\s+|have\s+|had\s+)?"
-    r"(?:sold|bought|spent|lost|found|owe|paid|repaid|settled|purchased|stocked\s+in)\b|"
+    r"(?:sold|bought|spent|lost|found|owe|paid|repaid|settled|purchased|"
+    r"refunded|returned|stocked\s+in)\b|"
+    r"(?:customer|client|buyer)\s+(?:returned|brought\s+back)\b|"
+    r"(?:refund(?:ed)?|return(?:ed)?|undo)\s+|"
+    r"cancel\s+(?:(?:the|last|that|this)\s+)*(?:.+?\s+)?sale\b|"
     r"stock(?:ed|ing)?\s+in\b|"
     r"(?:record|add)\s+|"
     r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|"
@@ -103,7 +107,7 @@ _CONVERSATIONAL_CHITCHAT_RE = re.compile(
     r"what\s+can\s+you\s+do\b|are\s+you\s+there\b|"
     r"hi\b|hello\b|hey\b|good\s+(?:morning|afternoon|evening)\b|"
     r"thanks\b|thank\s+you\b|yo\b|sup\b|"
-    r"never\s*mind\b|cancel\b|forget\s+it\b)",
+    r"never\s*mind\b|cancel\s*[.!?]*$|forget\s+it\b)",
     re.IGNORECASE,
 )
 _LEADING_PRICE_RE = re.compile(
@@ -173,6 +177,7 @@ class Continuation:
     recent_items: tuple[str, ...] = ()
     known_items_total: int | None = None
     recent_event: RecentEvent | None = None
+    recent_events: tuple[RecentEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -384,6 +389,18 @@ def _compose_single(
         if attached is not None:
             return _ComposeResult(attached)
 
+    if "quantity" in names and "amount" not in names:
+        qty_lead = re.match(rf"^(?P<number>{NUMBER_RE.pattern})\s+\S+", cleaned_answer)
+        if qty_lead is not None and analyze(cleaned_answer).money is None:
+            attached = _attach_bare_number(
+                original,
+                qty_lead.group("number"),
+                missing,
+                is_final=is_final,
+            )
+            if attached is not None:
+                return _ComposeResult(attached)
+
     if analyze(cleaned_answer).money is None:
         names = {field.strip().lower() for field in missing if field.strip()}
         if "customer" in names:
@@ -487,7 +504,7 @@ def _apply_scope_question_context(
     if (
         orig_ev.money is None
         and "amount" not in missing_set
-        and orig_ev.speech in {"sale", "purchase", "customer_debt"}
+        and orig_ev.speech in {"sale", "purchase", "sale_return", "customer_debt"}
     ):
         if not answer_has_number:
             updated = _attach_price(updated, q_price)
@@ -506,7 +523,7 @@ def _apply_scope_question_context(
         and "quantity" not in missing_set
         and (orig_ev.quantity is None or orig_ev.vague_quantity)
         and q_qty is not None
-        and orig_ev.speech in {"sale", "purchase"}
+        and orig_ev.speech in {"sale", "purchase", "sale_return"}
         and orig_ev.item
     ):
         attached = _attach_bare_number(updated, q_qty, ("quantity",))
@@ -534,7 +551,11 @@ def _recover_missing_scope_qty(
     if _parse_number(q_qty_raw) is None:
         return text
     ev = analyze(text)
-    if (ev.quantity is None or ev.vague_quantity) and ev.speech in {"sale", "purchase"} and ev.item:
+    if (
+        (ev.quantity is None or ev.vague_quantity)
+        and ev.speech in {"sale", "purchase", "sale_return"}
+        and ev.item
+    ):
         attached = _attach_bare_number(text, q_qty_raw, ("quantity",))
         if attached is not None:
             return attached
@@ -555,7 +576,7 @@ def _price_is_the_total(
     if "amount_scope" in names:
         return False
     evidence = analyze(original)
-    if evidence.speech in {"sale", "purchase", "customer_debt"}:
+    if evidence.speech in {"sale", "purchase", "sale_return", "customer_debt"}:
         if evidence.quantity is not None and evidence.quantity == 1:
             return True
         return False
@@ -591,7 +612,7 @@ def _attach_bare_number(
     if "amount_scope" in names and "quantity" not in names and "amount" not in names:
         if not is_final:
             return original
-        if evidence.speech in {"sale", "purchase", "customer_debt"}:
+        if evidence.speech in {"sale", "purchase", "sale_return", "customer_debt"}:
             if evidence.money is not None:
                 if parsed == evidence.money:
                     return original
@@ -609,17 +630,23 @@ def _attach_bare_number(
         missing_amount = evidence.money is None and evidence.speech in {
             "sale",
             "purchase",
+            "sale_return",
             "expense",
             "customer_debt",
         }
         missing_qty = (
-            (evidence.quantity is None or evidence.vague_quantity)
-            and evidence.speech in {"sale", "purchase", "inventory_adjustment"}
+            (
+                evidence.quantity is None
+                or evidence.vague_quantity
+                or evidence.zero_quantity
+                or evidence.negative_quantity
+            )
+            and evidence.speech in {"sale", "purchase", "sale_return", "inventory_adjustment"}
         )
         if not missing_amount and not missing_qty:
             if (
                 is_final
-                and evidence.speech in {"sale", "purchase", "customer_debt"}
+                and evidence.speech in {"sale", "purchase", "sale_return", "customer_debt"}
                 and evidence.amount_scope == "ambiguous"
                 and evidence.money is not None
             ):
@@ -636,9 +663,33 @@ def _attach_bare_number(
         return None
 
     if role == "amount":
-        if evidence.speech in {"sale", "purchase"} and _price_is_the_total(original, missing):
+        if evidence.speech in {"sale", "purchase", "sale_return"} and _price_is_the_total(
+            original, missing
+        ):
             return _attach_price(original, f"{number_surface} total")
         return _attach_price(original, number_surface)
+
+    if (
+        evidence.quantity_surface
+        and (
+            evidence.zero_quantity
+            or evidence.negative_quantity
+            or (evidence.quantity is not None and evidence.quantity <= 0)
+        )
+    ):
+        qty_surf = re.escape(evidence.quantity_surface)
+        if evidence.item:
+            before_item = re.compile(
+                rf"(?<!\w){qty_surf}(?!\w)(?=\s+{re.escape(evidence.item)})",
+                re.IGNORECASE,
+            )
+            if before_item.search(original) is not None:
+                rewritten = before_item.sub(number_surface, original, count=1)
+                return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+        any_qty = re.compile(rf"(?<!\w){qty_surf}(?!\w)", re.IGNORECASE)
+        if any_qty.search(original) is not None:
+            rewritten = any_qty.sub(number_surface, original, count=1)
+            return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
 
     if not evidence.item:
         return None
@@ -662,6 +713,10 @@ def _replace_money_preserving_scope(original: str, number_surface: str) -> str:
         if _is_money(before, after, full_before):
             replaced = original[: match.start()] + number_surface + original[match.end() :]
             return replaced if replaced.endswith(".") else f"{replaced.rstrip('.!?')}."
+    bare_span = analyze(original).bare_money_span
+    if bare_span is not None:
+        replaced = original[: bare_span[0]] + number_surface + original[bare_span[1] :]
+        return replaced if replaced.endswith(".") else f"{replaced.rstrip('.!?')}."
     return _attach_price(original, number_surface)
 
 
@@ -820,7 +875,7 @@ def _attach_item(original: str, answer: str) -> str | None:
     if NUMBER_RE.search(candidate) is not None:
         return None
     ev = analyze(original)
-    if ev.speech not in {"sale", "purchase", "inventory_adjustment"} or ev.item:
+    if ev.speech not in {"sale", "purchase", "sale_return", "inventory_adjustment"} or ev.item:
         return None
     qty_unit = _QTY_UNIT_RE.search(original)
     if qty_unit is not None:
@@ -986,7 +1041,7 @@ def _handle_item_clarification_answer(
         return None
 
     if not original_item or (
-        orig_ev.speech not in {"sale", "purchase", "inventory_adjustment"}
+        orig_ev.speech not in {"sale", "purchase", "sale_return", "inventory_adjustment"}
         and question_item is None
     ):
         return None

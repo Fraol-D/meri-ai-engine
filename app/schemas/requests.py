@@ -25,6 +25,7 @@ from app.interpreter.units import (
 _RECENT_EVENT_TYPES = frozenset(
     {
         "sale",
+        "sale_return",
         "expense",
         "purchase",
         "inventory_adjustment",
@@ -33,6 +34,7 @@ _RECENT_EVENT_TYPES = frozenset(
     }
 )
 _RECENT_DIRECTIONS = frozenset({"owed_to_business", "owed_by_business"})
+_MAX_RECENT_EVENTS = 20
 _MAX_RECENT_ID_LEN = 128
 _MAX_RECENT_TEXT_LEN = 120
 _MAX_RECENT_NOTE_LEN = 200
@@ -82,6 +84,7 @@ class RecentEvent(BaseModel):
     id: str
     event_type: Literal[
         "sale",
+        "sale_return",
         "expense",
         "purchase",
         "inventory_adjustment",
@@ -94,6 +97,7 @@ class RecentEvent(BaseModel):
     unit_price: int | float | None = None
     currency: str | None = None
     customer: str | None = None
+    unit: str | None = None
     paid_amount: int | float | None = None
     date: str | None = None
     supplier: str | None = None
@@ -126,6 +130,7 @@ class RecentEvent(BaseModel):
     @field_validator(
         "item",
         "customer",
+        "unit",
         "supplier",
         "description",
         "category",
@@ -192,7 +197,7 @@ class RecentEvent(BaseModel):
             ):
                 raise ValueError("recent_event.paid_amount cannot exceed amount")
         if self.quantity is not None:
-            if self.event_type in {"sale", "purchase"} and self.quantity <= 0:
+            if self.event_type in {"sale", "purchase", "sale_return"} and self.quantity <= 0:
                 raise ValueError("recent_event.quantity must be positive")
             if self.event_type == "inventory_adjustment" and self.quantity == 0:
                 raise ValueError("recent_event.quantity must be non-zero")
@@ -220,6 +225,7 @@ class InterpretContext(BaseModel):
     recent_items: list[str] = Field(default_factory=list)
     known_items_total: int | None = None
     recent_event: RecentEvent | None = None
+    recent_events: list[RecentEvent] = Field(default_factory=list)
 
     @field_validator("known_items", mode="before")
     @classmethod
@@ -257,6 +263,31 @@ class InterpretContext(BaseModel):
             return RecentEvent.model_validate(value)
         except (ValidationError, ValueError):
             return None
+
+    @field_validator("recent_events", mode="before")
+    @classmethod
+    def validate_recent_events(cls, value: object) -> list[RecentEvent]:
+        if value is None or not isinstance(value, (list, tuple)):
+            return []
+        validated: list[RecentEvent] = []
+        for idx, entry in enumerate(value):
+            if isinstance(entry, RecentEvent):
+                validated.append(entry)
+            elif isinstance(entry, dict):
+                normalized = dict(entry)
+                nested_data = normalized.get("data")
+                if isinstance(nested_data, dict):
+                    for key, val in nested_data.items():
+                        normalized.setdefault(key, val)
+                if "id" not in normalized:
+                    normalized["id"] = f"recent-{idx}"
+                try:
+                    validated.append(RecentEvent.model_validate(normalized))
+                except (ValidationError, ValueError):
+                    continue
+            if len(validated) >= _MAX_RECENT_EVENTS:
+                break
+        return validated
 
 
 class InterpretRequest(BaseModel):
