@@ -6,18 +6,30 @@ import re
 from collections.abc import Sequence
 from decimal import Decimal
 
+from app.interpreter import normalization
 from app.interpreter.followup import build_update_from_llm_draft
+from app.interpreter.multi_item import detect_multi_item_trade
 from app.interpreter.normalization import (
     MAX_AMOUNT,
     MAX_QUANTITY,
     ArithmeticSafetyError,
     apply_discount,
+    is_future_date,
     multiply_unit_price,
     normalize_currency,
     parse_iso_date,
     to_json_number,
 )
 from app.interpreter.raw import Draft
+from app.interpreter.references import (
+    ambiguous_reference_clarification,
+    extract_stock_query_item,
+    find_reference_phrase,
+    is_amharic_language,
+    match_reference_candidates,
+    rewrite_reference_in_text,
+    unknown_stock_query_clarification,
+)
 from app.interpreter.rules import (
     VAGUE_ITEMS,
     Evidence,
@@ -64,6 +76,140 @@ _ORDER = [
 ]
 _EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt", "debt_payment"}
 _PHRASE_LIMIT = 80
+_EVENT_SINGULAR_EN = {
+    "sale": "sale",
+    "purchase": "purchase",
+    "expense": "expense",
+    "inventory_adjustment": "inventory change",
+    "customer_debt": "debt",
+    "debt_payment": "payment",
+}
+_EVENT_PLURAL_EN = {
+    "sale": "sales",
+    "purchase": "purchases",
+    "expense": "expenses",
+    "inventory_adjustment": "inventory changes",
+    "customer_debt": "debts",
+    "debt_payment": "payments",
+}
+_EVENT_SINGULAR_AM = {
+    "sale": "ሽያጭ",
+    "purchase": "ግዢ",
+    "expense": "ወጪ",
+    "inventory_adjustment": "የክምችት ለውጥ",
+    "customer_debt": "ዕዳ",
+    "debt_payment": "ክፍያ",
+}
+_EVENT_PLURAL_AM = {
+    "sale": "ሽያጮችን",
+    "purchase": "ግዢዎችን",
+    "expense": "ወጪዎችን",
+    "inventory_adjustment": "የክምችት ለውጦችን",
+    "customer_debt": "ዕዳዎችን",
+    "debt_payment": "ክፍያዎችን",
+}
+
+
+def invalid_date_clarification(
+    date_label: str | None,
+    event_type: str | None,
+    *,
+    language: str = "en",
+) -> ClarificationResult:
+    today_iso = normalization.addis_today().isoformat()
+    if not date_label:
+        question = (
+            f"የትኛውን ቀን ልጠቀም? ዛሬ፣ ትናንት ወይም እንደ {today_iso} ያለ ቀን ይናገሩ።"
+            if is_amharic_language(language)
+            else "What date should I use? Please give a specific date as YYYY-MM-DD."
+        )
+        return ClarificationResult(
+            type="clarification",
+            question=question,
+            missing_fields=["date"],
+        )
+    if is_amharic_language(language):
+        ev_name = _EVENT_SINGULAR_AM.get(event_type or "", "ግብይት")
+        question = (
+            f"{date_label} ትክክለኛ ቀን አይደለም። ይህ {ev_name} መቼ ነው የተከሰተው? "
+            f"ዛሬ፣ ትናንት ወይም እንደ {today_iso} ያለ ቀን መናገር ይችላሉ።"
+        )
+    else:
+        ev_name = _EVENT_SINGULAR_EN.get(event_type or "", "transaction")
+        question = (
+            f"{date_label} isn't a real date. What date did this {ev_name} happen? "
+            f"You can say today, yesterday, or a date like {today_iso}."
+        )
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["date"],
+    )
+
+
+def future_date_clarification(
+    date_label: str,
+    event_type: str | None,
+    *,
+    language: str = "en",
+) -> ClarificationResult:
+    today_iso = normalization.addis_today().isoformat()
+    if is_amharic_language(language):
+        ev_plural = _EVENT_PLURAL_AM.get(event_type or "", "ግብይቶችን")
+        question = (
+            f"ቀደም ብለው የተከሰቱ {ev_plural} ብቻ ነው መመዝገብ የምችለው፤ "
+            f"{date_label} ግን የወደፊት ቀን ነው። መቼ ነው የተከሰተው? "
+            f"ዛሬ፣ ትናንት ወይም እንደ {today_iso} ያለ ቀን መናገር ይችላሉ።"
+        )
+    else:
+        ev_plural = _EVENT_PLURAL_EN.get(event_type or "", "transactions")
+        question = (
+            f"I can only record {ev_plural} that already happened, "
+            f"and {date_label} is in the future. What date did it happen? "
+            f"You can say today, yesterday, or a date like {today_iso}."
+        )
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["date"],
+    )
+
+
+def validate_event_date(
+    draft_date: str | None,
+    evidence: Evidence,
+    event_type: str | None,
+    *,
+    language: str = "en",
+) -> ClarificationResult | None:
+    """Validate explicit and relative dates for both rule-based and LLM paths."""
+    if evidence.date_invalid:
+        return invalid_date_clarification(
+            evidence.invalid_date_label,
+            event_type,
+            language=language,
+        )
+    if evidence.future_date_phrase:
+        return future_date_clarification(
+            evidence.future_date_phrase,
+            event_type,
+            language=language,
+        )
+    if draft_date is not None:
+        parsed = parse_iso_date(draft_date)
+        if parsed is None:
+            return invalid_date_clarification(
+                f'"{draft_date}"',
+                event_type,
+                language=language,
+            )
+        if is_future_date(parsed):
+            return future_date_clarification(
+                parsed,
+                event_type,
+                language=language,
+            )
+    return None
 
 
 def busy_clarification(retry_after_seconds: int | float | None = None) -> ClarificationResult:
@@ -190,6 +336,46 @@ def unsupported_profit_clarification() -> ClarificationResult:
     )
 
 
+def _finalize_query(
+    text: str,
+    *,
+    known_items: Sequence[str] = (),
+    recent_items: Sequence[str] = (),
+    known_items_total: int | None = None,
+    language: str = "en",
+) -> InterpretationResult:
+    cleaned_query = text.strip()
+    ref = find_reference_phrase(cleaned_query)
+    if ref is not None:
+        matches = match_reference_candidates(ref, known_items, recent_items)
+        if len(matches) == 1:
+            rewritten = rewrite_reference_in_text(
+                cleaned_query,
+                ref,
+                matches[0],
+                is_query=True,
+            )
+            return QueryResult(type="query", query=rewritten)
+        if len(matches) >= 2:
+            return ambiguous_reference_clarification(ref, matches, language=language)
+        return QueryResult(type="query", query=cleaned_query)
+
+    stock_item = extract_stock_query_item(cleaned_query)
+    if stock_item is not None:
+        normalized_total = normalize_known_items_total(known_items_total)
+        clean_known = build_item_candidates(known_items, ())
+        item_candidates = build_item_candidates(known_items, recent_items)
+        if (
+            normalized_total is not None
+            and (not clean_known or normalized_total == 0)
+            and find_exact_item_match(stock_item, item_candidates) is None
+            and resolve_amharic_item_alias(stock_item, item_candidates) is None
+        ):
+            return unknown_stock_query_clarification(stock_item, language=language)
+
+    return QueryResult(type="query", query=cleaned_query)
+
+
 def finalize(
     draft: Draft,
     text: str,
@@ -199,6 +385,7 @@ def finalize(
     known_items_total: int | None = None,
     confirmed_new_item: str | None = None,
     recent_event: RecentEvent | None = None,
+    language: str = "en",
 ) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
@@ -209,7 +396,13 @@ def finalize(
     if evidence.speech == "unsupported_profit":
         return unsupported_profit_clarification()
     if evidence.speech == "query" or (draft.kind == "query" and evidence.speech == "query"):
-        return QueryResult(type="query", query=text.strip())
+        return _finalize_query(
+            text,
+            known_items=known_items,
+            recent_items=recent_items,
+            known_items_total=known_items_total,
+            language=language,
+        )
     if draft.kind == "update_event":
         if recent_event is None:
             return targeted_unknown_clarification(evidence)
@@ -225,7 +418,13 @@ def finalize(
     else:
         grounded = ground_unrecognized(draft, evidence, text)
         if grounded.kind == "query":
-            return QueryResult(type="query", query=text.strip())
+            return _finalize_query(
+                text,
+                known_items=known_items,
+                recent_items=recent_items,
+                known_items_total=known_items_total,
+                language=language,
+            )
     return decide(
         grounded,
         evidence,
@@ -233,6 +432,7 @@ def finalize(
         recent_items=recent_items,
         known_items_total=known_items_total,
         confirmed_new_item=confirmed_new_item,
+        language=language,
     )
 
 
@@ -312,10 +512,19 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
 
     if evidence.date and not evidence.relative_date and not evidence.date_invalid:
         grounded.date = evidence.date
-    else:
-        grounded.date = parse_iso_date(draft.date) if draft.date and draft.date in text else None
-        if evidence.relative_date or evidence.date_invalid:
+    elif evidence.relative_date or evidence.date_invalid:
+        grounded.date = None
+    elif draft.date:
+        parsed_draft_date = parse_iso_date(draft.date)
+        if parsed_draft_date is None:
+            # Preserve invalid LLM dates so decide() clarifies instead of dropping them.
+            grounded.date = draft.date
+        elif is_future_date(parsed_draft_date) or draft.date in text:
+            grounded.date = parsed_draft_date
+        else:
             grounded.date = None
+    else:
+        grounded.date = None
 
     if grounded.event_type is None:
         grounded.kind = "clarification"
@@ -330,12 +539,24 @@ def decide(
     recent_items: Sequence[str] = (),
     known_items_total: int | None = None,
     confirmed_new_item: str | None = None,
+    language: str = "en",
 ) -> InterpretationResult:
     _sanitize_draft_numbers(draft)
     _sanitize_draft_item(draft)
     _enforce_inventory_direction(draft, evidence)
     if draft.event_type not in _EVENTS:
         return targeted_unknown_clarification(evidence)
+
+    if draft.event_type in {"sale", "purchase"}:
+        multi_clarification = detect_multi_item_trade(
+            evidence.original,
+            known_items=known_items,
+            recent_items=recent_items,
+            known_items_total=known_items_total,
+            language=language,
+        )
+        if multi_clarification is not None:
+            return multi_clarification
 
     if evidence.conflicting_amounts:
         surfaces = list(dict.fromkeys(evidence.money_surfaces))
@@ -349,10 +570,51 @@ def decide(
             missing_fields=["amount"],
         )
 
+    date_clarification = validate_event_date(
+        draft.date,
+        evidence,
+        draft.event_type,
+        language=language,
+    )
+    if date_clarification is not None:
+        return date_clarification
+
     normalized_total = normalize_known_items_total(known_items_total)
     clean_recent = build_item_candidates(recent_items, ())
     item_candidates = build_item_candidates(recent_items, known_items)
     has_inventory_knowledge = normalized_total is not None or bool(item_candidates)
+
+    if (
+        draft.event_type in {"sale", "purchase", "inventory_adjustment"}
+        and not _is_confirmed_new_item(draft.item or "", confirmed_new_item)
+    ):
+        ref = find_reference_phrase(evidence.original)
+        if ref is not None:
+            ref_matches = match_reference_candidates(ref, known_items, recent_items)
+            if len(ref_matches) >= 2:
+                return ambiguous_reference_clarification(ref, ref_matches, language=language)
+            if len(ref_matches) == 1:
+                draft.item = ref_matches[0]
+                draft.vague_item = False
+                if (
+                    ref.singular
+                    and not ref.has_explicit_qty_before
+                    and draft.quantity is None
+                    and not draft.vague_quantity
+                ):
+                    draft.quantity = Decimal(1)
+                    _enforce_inventory_direction(draft, evidence)
+                    if (
+                        draft.event_type in {"sale", "purchase"}
+                        and draft.amount is None
+                        and draft.unit_price is None
+                        and evidence.money is not None
+                        and evidence.money > 0
+                        and not evidence.negative_amount
+                        and not evidence.vague_amount
+                    ):
+                        draft.amount = evidence.money
+                        draft.amount_scope = "total"
 
     truncated_prefix: str | None = None
     if (

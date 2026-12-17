@@ -12,18 +12,18 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from app.interpreter.normalization import (
-    DAY_FIRST_RE,
-    ISO_DATE_RE,
-    MONTH_FIRST_RE,
     addis_yesterday_iso,
     find_concrete_dates,
     normalize_currency,
+    scan_concrete_dates,
+    strip_concrete_dates,
 )
 from app.interpreter.numbers import UNSIGNED_NUMBER_EXPR
 from app.interpreter.rules import (
     _OMITTED_DATE_RE,
     _YESTERDAY_DATE_RE,
     CURRENCY_RE,
+    FUTURE_RELATIVE_DATE_RE,
     NUMBER_RE,
     RELATIVE_DATE_RE,
     TOTAL_RE,
@@ -810,27 +810,8 @@ def _apply_date(text: str, change: _Change) -> str:
 
 
 def _strip_dates(text: str) -> str:
-    text = re.sub(
-        rf"\b(?:on|dated)\s+{ISO_DATE_RE.pattern}",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        rf"\b(?:on|dated)\s+{MONTH_FIRST_RE.pattern}",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        rf"\b(?:on|dated)\s+{DAY_FIRST_RE.pattern}",
-        " ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = ISO_DATE_RE.sub(" ", text)
-    text = MONTH_FIRST_RE.sub(" ", text)
-    text = DAY_FIRST_RE.sub(" ", text)
+    text = strip_concrete_dates(text)
+    text = FUTURE_RELATIVE_DATE_RE.sub(" ", text)
     text = RELATIVE_DATE_RE.sub(" ", text)
     text = _YESTERDAY_DATE_RE.sub(" ", text)
     text = _OMITTED_DATE_RE.sub(" ", text)
@@ -856,10 +837,7 @@ def _role_span(text: str, role: str) -> tuple[int, int] | None:
 
 
 def _date_spans(text: str) -> list[tuple[int, int]]:
-    spans: list[tuple[int, int]] = []
-    for pattern in (ISO_DATE_RE, MONTH_FIRST_RE, DAY_FIRST_RE):
-        spans.extend(match.span() for match in pattern.finditer(text))
-    return spans
+    return list(scan_concrete_dates(text).spans)
 
 
 def _covered(span: tuple[int, int], occupied: list[tuple[int, int]]) -> bool:

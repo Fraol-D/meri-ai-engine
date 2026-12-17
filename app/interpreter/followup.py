@@ -11,10 +11,11 @@ from app.interpreter.normalization import (
     MAX_QUANTITY,
     ArithmeticSafetyError,
     addis_yesterday_iso,
-    find_concrete_dates,
+    is_future_date,
     multiply_unit_price,
     normalize_currency,
     parse_iso_date,
+    scan_concrete_dates,
     to_json_number,
 )
 from app.interpreter.numbers import NUMBER_EXPR, parse_number
@@ -23,6 +24,7 @@ from app.interpreter.rules import (
     _OMITTED_DATE_RE,
     _YESTERDAY_DATE_RE,
     CURRENCY_RE,
+    FUTURE_RELATIVE_DATE_RE,
     RELATIVE_DATE_RE,
     TOTAL_RE,
     UNIT_CUE_RE,
@@ -892,17 +894,22 @@ def try_followup_correction(
     m_date = _EXPLICIT_DATE_RE.match(body)
     date_candidate = m_date.group("rest") if m_date is not None else (body if has_any_cue else None)
     if date_candidate:
-        concrete, invalid, _spans = find_concrete_dates(date_candidate)
-        if concrete is not None and not invalid:
-            return _finalize_update(recent_event, {"date": concrete})
-        if invalid:
-            return ClarificationResult(
-                type="clarification",
-                question="What date should I use? Please give a specific date as YYYY-MM-DD.",
-                missing_fields=["date"],
-            )
+        from app.interpreter.validation import (
+            future_date_clarification,
+            invalid_date_clarification,
+        )
+
+        scan = scan_concrete_dates(date_candidate)
+        if scan.iso_date is not None and not scan.invalid:
+            if is_future_date(scan.iso_date):
+                return future_date_clarification(scan.iso_date, recent_event.event_type)
+            return _finalize_update(recent_event, {"date": scan.iso_date})
+        if scan.invalid:
+            return invalid_date_clarification(scan.invalid_label, recent_event.event_type)
         if _YESTERDAY_DATE_RE.fullmatch(date_candidate.strip()) is not None:
             return _finalize_update(recent_event, {"date": addis_yesterday_iso()})
+        if FUTURE_RELATIVE_DATE_RE.fullmatch(date_candidate.strip()) is not None:
+            return future_date_clarification(date_candidate.strip(), recent_event.event_type)
         if RELATIVE_DATE_RE.fullmatch(date_candidate.strip()) is not None:
             return ClarificationResult(
                 type="clarification",
@@ -1106,8 +1113,17 @@ def build_update_from_llm_draft(
             updates["currency"] = code
 
     if "date" in allowed and draft.date:
+        from app.interpreter.validation import (
+            future_date_clarification,
+            invalid_date_clarification,
+        )
+
         iso = parse_iso_date(draft.date)
-        if iso and (iso in text or evidence.date == iso):
+        if iso is None:
+            return invalid_date_clarification(f'"{draft.date}"', recent_event.event_type)
+        if is_future_date(iso):
+            return future_date_clarification(iso, recent_event.event_type)
+        if iso in text or evidence.date == iso:
             updates["date"] = iso
 
     if not updates:
