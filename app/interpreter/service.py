@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from app.interpreter.continuation import Continuation, resolve_utterance
 from app.interpreter.corrections import replacement_clarification
@@ -36,8 +37,18 @@ class InterpreterService:
         text: str,
         language: str = "en",
         continuation: Continuation | None = None,
+        *,
+        known_items: Sequence[str] | None = None,
+        recent_items: Sequence[str] | None = None,
     ) -> InterpretationResult:
-        return interpret_text(text, language, self.provider, continuation)
+        return interpret_text(
+            text,
+            language,
+            self.provider,
+            continuation,
+            known_items=known_items,
+            recent_items=recent_items,
+        )
 
 
 def interpret_text(
@@ -45,6 +56,9 @@ def interpret_text(
     language: str = "en",
     provider: LLMProvider | None = None,
     continuation: Continuation | None = None,
+    *,
+    known_items: Sequence[str] | None = None,
+    recent_items: Sequence[str] | None = None,
 ) -> InterpretationResult:
     resolved = resolve_utterance(text, continuation)
     if resolved.unrelated_message:
@@ -75,4 +89,19 @@ def interpret_text(
             return targeted_unknown_clarification(evidence)
     else:
         draft = draft_from_evidence(evidence)
-    return finalize(draft, cleaned)
+    effective_known = (
+        known_items
+        if known_items is not None
+        else (continuation.known_items if continuation is not None else ())
+    )
+    effective_recent = (
+        recent_items
+        if recent_items is not None
+        else (continuation.recent_items if continuation is not None else ())
+    )
+    return finalize(
+        draft,
+        cleaned,
+        known_items=effective_known,
+        recent_items=effective_recent,
+    )

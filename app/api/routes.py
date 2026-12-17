@@ -121,7 +121,11 @@ def _is_valid_duration_ms(raw: str | None) -> bool:
         value = float(cleaned)
     except ValueError:
         return False
-    return math.isfinite(value) and 0 < value <= MAX_AUDIO_DURATION_MS
+    if not math.isfinite(value):
+        return False
+    if value == 0:
+        return not cleaned.startswith("-")
+    return 0 < value <= MAX_AUDIO_DURATION_MS
 
 
 async def _read_audio_bytes(upload: UploadFile, max_bytes: int) -> bytes | None:
@@ -140,7 +144,12 @@ async def _read_audio_bytes(upload: UploadFile, max_bytes: int) -> bytes | None:
 
 def _continuation(body: InterpretRequest) -> Continuation | None:
     context = body.context
-    if context is None or not context.original_text.strip():
+    if context is None:
+        return None
+    original_text = (context.original_text or "").strip()
+    known_items = tuple(context.known_items)
+    recent_items = tuple(context.recent_items)
+    if not original_text and not known_items and not recent_items:
         return None
     previous = context.previous_result
     missing = tuple(previous.missing_fields) if previous is not None else ()
@@ -150,7 +159,9 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
         else None
     )
     return Continuation(
-        original_text=context.original_text.strip(),
+        original_text=original_text,
         missing_fields=missing,
         question=question,
+        known_items=known_items,
+        recent_items=recent_items,
     )

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from app.interpreter.units import UNIT_WORD_LIST
+
+_UNIT_WORDS_TEXT = ", ".join(UNIT_WORD_LIST)
+
 SYSTEM_PROMPT = "\n".join(
     [
         "You extract one utterance for Meri, a bookkeeping assistant.",
@@ -12,6 +16,10 @@ SYSTEM_PROMPT = "\n".join(
         "- Never invent quantity, amount, item, description, reason, customer, or direction.",
         "- some, a few, many, several, something, and stuff are vague.",
         "- Set the matching vague flag and leave that value null.",
+        f"- Unit words directly after a quantity ({_UNIT_WORDS_TEXT}) are a UNIT, never the item.",
+        "  Strip '<unit> of ' to get the item (e.g. '5 pairs of shoes' -> item 'shoes',",
+        "  '3 kg of sugar' -> item 'sugar', '2 boxes of nails' -> item 'nails').",
+        "  If only a unit word follows the quantity (e.g. '5 pair'), leave item null.",
         "- If a sale or purchase has a quantity and a price but does not say total or each,",
         "  set amount_scope to ambiguous and leave amount and unit_price null.",
         "- total, in total, and altogether mean amount_scope total.",
@@ -34,7 +42,8 @@ SYSTEM_PROMPT = "\n".join(
         "  Keep a unit price in unit_price and do not keep the rejected number.",
         "- 'No, that is wrong' with no replacement is a clarification.",
         "  Do not keep the rejected quantity or amount.",
-        "- A business question uses kind query and copies the user's words into query.",
+        "- A business question (including inventory cost, stock worth, or inventory value)",
+        "  uses kind query and copies the user's words into query.",
         "- A statement that something happened is not a query.",
         "- event_type is sale, expense, purchase, inventory_adjustment, or customer_debt.",
     ]

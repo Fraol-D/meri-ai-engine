@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from decimal import Decimal
 
 from app.interpreter.normalization import (
+    MAX_AMOUNT,
+    MAX_QUANTITY,
     ArithmeticSafetyError,
     multiply_unit_price,
     normalize_currency,
@@ -14,11 +17,18 @@ from app.interpreter.normalization import (
 )
 from app.interpreter.raw import Draft
 from app.interpreter.rules import (
+    VAGUE_ITEMS,
     Evidence,
     analyze,
     draft_from_evidence,
     inventory_polarity,
     inventory_reason,
+)
+from app.interpreter.units import (
+    MAX_ITEM_OPTIONS,
+    build_item_candidates,
+    is_unit_word,
+    strip_unit_from_item,
 )
 from app.schemas.responses import (
     ClarificationResult,
@@ -158,7 +168,13 @@ def unsupported_profit_clarification() -> ClarificationResult:
     )
 
 
-def finalize(draft: Draft, text: str) -> InterpretationResult:
+def finalize(
+    draft: Draft,
+    text: str,
+    *,
+    known_items: Sequence[str] = (),
+    recent_items: Sequence[str] = (),
+) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
     evidence = analyze(text)
     if evidence.speech == "chitchat":
@@ -175,7 +191,7 @@ def finalize(draft: Draft, text: str) -> InterpretationResult:
         grounded = ground_unrecognized(draft, evidence, text)
         if grounded.kind == "query":
             return QueryResult(type="query", query=text.strip())
-    return decide(grounded, evidence)
+    return decide(grounded, evidence, known_items=known_items, recent_items=recent_items)
 
 
 def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
@@ -184,7 +200,7 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         kind=draft.kind,
         confident=False,
         event_type=draft.event_type if draft.event_type in _EVENTS else None,
-        item=_phrase(draft.item, text),
+        item=_sanitize_model_item(draft.item, text),
         description=_phrase(draft.description, text),
         customer=_phrase(draft.customer, text),
         supplier=_phrase(draft.supplier, text),
@@ -240,7 +256,15 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
     return grounded
 
 
-def decide(draft: Draft, evidence: Evidence) -> InterpretationResult:
+def decide(
+    draft: Draft,
+    evidence: Evidence,
+    *,
+    known_items: Sequence[str] = (),
+    recent_items: Sequence[str] = (),
+) -> InterpretationResult:
+    _sanitize_draft_numbers(draft)
+    _sanitize_draft_item(draft)
     _enforce_inventory_direction(draft, evidence)
     if draft.event_type not in _EVENTS:
         return targeted_unknown_clarification(evidence)
@@ -257,13 +281,29 @@ def decide(draft: Draft, evidence: Evidence) -> InterpretationResult:
             missing_fields=["amount"],
         )
 
+    item_candidates: list[str] = []
+    if (
+        draft.event_type in {"sale", "purchase", "inventory_adjustment"}
+        and not draft.item
+        and not draft.vague_item
+    ):
+        item_candidates = build_item_candidates(recent_items, known_items)
+        if len(item_candidates) == 1:
+            draft.item = item_candidates[0]
+
     _apply_unit_total(draft)
     missing = collect_missing(draft, evidence)
     if missing:
-        options = ["Total", "Each"] if "amount_scope" in missing else None
+        options: list[str] | None = None
+        item_options: list[str] | None = None
+        if "amount_scope" in missing:
+            options = ["Total", "Each"]
+        elif "item" in missing and len(item_candidates) > 1:
+            item_options = item_candidates[:MAX_ITEM_OPTIONS]
+            options = item_options
         return ClarificationResult(
             type="clarification",
-            question=build_question(missing, draft, evidence),
+            question=build_question(missing, draft, evidence, item_options=item_options),
             missing_fields=missing,
             options=options,
         )
@@ -329,7 +369,13 @@ def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
     return [name for name in _ORDER if name in missing]
 
 
-def build_question(missing: list[str], draft: Draft, evidence: Evidence) -> str:
+def build_question(
+    missing: list[str],
+    draft: Draft,
+    evidence: Evidence,
+    *,
+    item_options: Sequence[str] | None = None,
+) -> str:
     event = draft.event_type or evidence.speech
     item = draft.item or "items"
     names = set(missing)
@@ -339,11 +385,11 @@ def build_question(missing: list[str], draft: Draft, evidence: Evidence) -> str:
         extras = [name for name in missing if name != "amount_scope"]
         if not extras:
             return question
-        return f"{question} {_join_parts(extras, draft, evidence, item)}"
+        return f"{question} {_join_parts(extras, draft, evidence, item, item_options=item_options)}"
 
-    if names == {"item", "quantity", "amount"} and event == "sale":
+    if names == {"item", "quantity", "amount"} and not item_options and event == "sale":
         return "What did you sell, how many, and for how much?"
-    if names == {"item", "quantity", "amount"} and event == "purchase":
+    if names == {"item", "quantity", "amount"} and not item_options and event == "purchase":
         return "What did you buy, how many, and for how much?"
     if names == {"quantity", "amount"} and event == "sale":
         return f"How many {item} did you sell, and for how much?"
@@ -359,8 +405,8 @@ def build_question(missing: list[str], draft: Draft, evidence: Evidence) -> str:
             f"Say whether {price} is the total or the price per {_singular(item)}."
         )
     if len(missing) == 1:
-        return _one_question(missing[0], draft, evidence, item)
-    return _join_parts(missing, draft, evidence, item)
+        return _one_question(missing[0], draft, evidence, item, item_options=item_options)
+    return _join_parts(missing, draft, evidence, item, item_options=item_options)
 
 
 def _apply_unit_total(draft: Draft) -> None:
@@ -432,14 +478,34 @@ def _money_phrase(evidence: Evidence) -> str:
     return str(money)
 
 
-def _one_question(name: str, draft: Draft, evidence: Evidence, item: str) -> str:
+def _format_choice_list(options: Sequence[str]) -> str:
+    items = list(options)
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} or {items[1]}"
+    return ", ".join(items[:-1]) + f", or {items[-1]}"
+
+
+def _one_question(
+    name: str,
+    draft: Draft,
+    evidence: Evidence,
+    item: str,
+    *,
+    item_options: Sequence[str] | None = None,
+) -> str:
     event = draft.event_type or evidence.speech
     if name == "item":
         if event == "purchase":
-            return "What did you buy?"
-        if event == "inventory_adjustment":
-            return "Which item changed?"
-        return "What did you sell?"
+            stem = "Which item did you buy"
+        elif event == "inventory_adjustment":
+            stem = "Which item changed"
+        else:
+            stem = "Which item did you sell"
+        if item_options and len(item_options) > 1:
+            return f"{stem}: {_format_choice_list(item_options)}?"
+        return f"{stem}?"
     if name == "description":
         return "What was the expense for?"
     if name == "quantity":
@@ -474,8 +540,18 @@ def _one_question(name: str, draft: Draft, evidence: Evidence, item: str) -> str
     return "Please state the missing detail."
 
 
-def _join_parts(names: list[str], draft: Draft, evidence: Evidence, item: str) -> str:
-    parts = [_one_question(name, draft, evidence, item) for name in names]
+def _join_parts(
+    names: list[str],
+    draft: Draft,
+    evidence: Evidence,
+    item: str,
+    *,
+    item_options: Sequence[str] | None = None,
+) -> str:
+    parts = [
+        _one_question(name, draft, evidence, item, item_options=item_options)
+        for name in names
+    ]
     return " ".join(parts)
 
 
@@ -508,6 +584,58 @@ def _phrase(value: str | None, text: str) -> str | None:
     if cleaned.lower() not in text.lower():
         return None
     return cleaned
+
+
+_LEADING_NUMBER_RE = re.compile(r"^\d[\d,]*(?:\.\d+)?\s+(.+)$")
+
+
+def _sanitize_model_item(value: str | None, text: str) -> str | None:
+    phrase = _phrase(value, text)
+    if phrase is None:
+        return None
+    lead_num = _LEADING_NUMBER_RE.match(phrase)
+    if lead_num is not None:
+        stripped, _unit = strip_unit_from_item(lead_num.group(1), after_quantity=True)
+    else:
+        after_qty = (
+            re.search(
+                rf"\b\d[\d,]*(?:\.\d+)?\s+{re.escape(phrase)}\b",
+                text,
+                re.IGNORECASE,
+            )
+            is not None
+        )
+        stripped, _unit = strip_unit_from_item(phrase, after_quantity=after_qty)
+    if not stripped or is_unit_word(stripped) or stripped.lower() in VAGUE_ITEMS:
+        return None
+    return stripped
+
+
+def _sanitize_draft_item(draft: Draft) -> None:
+    if not draft.item:
+        return
+    stripped, _unit = strip_unit_from_item(draft.item, after_quantity=False)
+    if not stripped or is_unit_word(stripped) or stripped.lower() in VAGUE_ITEMS:
+        draft.item = None
+    else:
+        draft.item = stripped
+
+
+def _sanitize_draft_numbers(draft: Draft) -> None:
+    if draft.quantity is not None and (
+        not draft.quantity.is_finite() or abs(draft.quantity) > MAX_QUANTITY
+    ):
+        draft.quantity = None
+    if draft.amount is not None and (
+        not draft.amount.is_finite() or draft.amount <= 0 or draft.amount > MAX_AMOUNT
+    ):
+        draft.amount = None
+    if draft.unit_price is not None and (
+        not draft.unit_price.is_finite()
+        or draft.unit_price <= 0
+        or draft.unit_price > MAX_AMOUNT
+    ):
+        draft.unit_price = None
 
 
 def _direction(value: str | None, text: str) -> str | None:

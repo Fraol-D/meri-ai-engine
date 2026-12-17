@@ -612,7 +612,7 @@ def test_self_correction_sentence_end_restatement_uses_last_amount() -> None:
         "type": "create_event",
         "event_type": "purchase",
         "data": {
-            "item": "cartons of stock",
+            "item": "stock",
             "quantity": 10,
             "amount": 80000,
             "currency": "ETB",

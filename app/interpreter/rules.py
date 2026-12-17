@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from app.interpreter.normalization import (
+    MAX_AMOUNT,
     MAX_QUANTITY,
     currency_display,
     find_concrete_dates,
@@ -14,6 +15,7 @@ from app.interpreter.normalization import (
     normalize_currency,
 )
 from app.interpreter.raw import Draft
+from app.interpreter.units import strip_unit_from_item
 
 WORD_NUMBERS: dict[str, int] = {
     "zero": 0,
@@ -165,7 +167,6 @@ _SUBJECT_STOP_NAMES = STOP_NAMES | {
     "person",
     "guy",
 }
-_PAIR_PREFIX_RE = re.compile(r"^pairs?\s+of\s+", re.IGNORECASE)
 _CASH_TRANSFER_FOR_RE = re.compile(
     r"\b(?:(?:paid|gave)\s+(?:me|us)|"
     r"(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid|"
@@ -211,7 +212,7 @@ _BUSINESS_TOPIC_RE = re.compile(
     re.IGNORECASE,
 )
 _TRANSACTION_STATEMENT_RE = re.compile(
-    r"\b(?:sold|sell|selling|bought|buy|buying|purchased|purchase|"
+    r"\b(?:sold|sell|selling|bought|buy|buying|purchased|purchase|stock(?:ed|ing)?\s+in|"
     r"spent|spend|spending|expense|paid|cost|costs|"
     r"owe|owes|owed|lost|damaged|stolen|stole|spoiled|removed|broke|broken|found)\b",
     re.IGNORECASE,
@@ -248,8 +249,16 @@ _INTERROGATIVE_RE = re.compile(
     r"am i|is there|are there|what's|whats)\b",
     re.IGNORECASE,
 )
+_INVENTORY_VALUE_QUERY_RE = re.compile(
+    r"^(?:(?:show|check|get|give|tell(?:\s+me)?|list|view|see)\s+)?"
+    r"(?:(?:the|my|our|current|total)\s+)*"
+    r"(?:inventory|stock)\s+(?:value|cost|worth|valuation)"
+    r"(?:\s+(?:now|today|currently|right\s+now))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _ASSERTION_RE = re.compile(
-    r"^(i|we)\s+(sold|bought|spent|lost|found|owe|paid|purchased)\b",
+    r"^(?:(?:i|we)\s+(?:sold|bought|spent|lost|found|owe|paid|purchased|stocked\s+in)|"
+    r"stock(?:ed|ing)?\s+in)\b",
     re.IGNORECASE,
 )
 
@@ -303,7 +312,11 @@ def is_compound_request(text: str) -> bool:
     has_question = False
     has_statement = False
     for clause in clauses:
-        if clause.endswith("?") or _INTERROGATIVE_RE.match(clause) is not None:
+        if (
+            clause.endswith("?")
+            or _INTERROGATIVE_RE.match(clause) is not None
+            or _INVENTORY_VALUE_QUERY_RE.match(clause) is not None
+        ):
             has_question = True
         elif not is_chitchat(clause) and _TRANSACTION_STATEMENT_RE.search(clause) is not None:
             has_statement = True
@@ -325,7 +338,9 @@ def is_query(text: str) -> bool:
         return False
     if stripped.endswith("?"):
         return True
-    return _INTERROGATIVE_RE.match(stripped) is not None
+    if _INTERROGATIVE_RE.match(stripped) is not None:
+        return True
+    return _INVENTORY_VALUE_QUERY_RE.match(stripped) is not None
 
 
 def analyze(text: str) -> Evidence:
@@ -444,7 +459,7 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
     seen_money = False
     for match in NUMBER_RE.finditer(text):
         value = _parse_number(match.group(1))
-        if value is None or abs(value) > MAX_QUANTITY:
+        if value is None or not value.is_finite() or abs(value) > MAX_AMOUNT:
             continue
         before = text[max(0, match.start() - 24) : match.start()]
         if match.group(1).lower() == "one" and re.search(r"\beach\s*$", before, re.IGNORECASE):
@@ -471,7 +486,7 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
             if money is None:
                 money = (value, match.group(1), after)
             continue
-        if re.match(r"\s+[A-Za-z]", after):
+        if re.match(r"\s+[A-Za-z]", after) and abs(value) <= MAX_QUANTITY:
             evidence.quantity_values.append(value)
             if quantity is None:
                 quantity = (value, match.group(1))
@@ -533,7 +548,7 @@ def _is_money(
             return False
         return True
     if re.search(
-        r"\b(?:paid|pay|spent|spend|spending|got|received|"
+        r"\b(?:paid|pay|spent|spend|spending|got|received|costing|priced\s+at|"
         r"gave\s+(?:me|us)|paid\s+(?:me|us)|owe|owes|owed)\s*$",
         before,
         re.IGNORECASE,
@@ -725,7 +740,11 @@ def _extract_speech(text: str, evidence: Evidence) -> None:
         evidence.speech = "sale"
     elif re.search(r"\b(spent|spend|spending|expense)\b", text, re.IGNORECASE):
         evidence.speech = "expense"
-    elif re.search(r"\b(bought|buy|buying|purchased|purchase)\b", text, re.IGNORECASE):
+    elif re.search(
+        r"\b(bought|buy|buying|purchased|purchase|stock(?:ed|ing)?\s+in)\b",
+        text,
+        re.IGNORECASE,
+    ):
         evidence.speech = "purchase"
     elif re.search(r"\b(sold|sell|selling|sale)\b", text, re.IGNORECASE):
         evidence.speech = "sale"
@@ -794,7 +813,10 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
 
 
 def _extract_trade(text: str, evidence: Evidence) -> None:
-    verbs = "sold|sell|selling|sale|took|bought|buy|buying|purchased|purchase"
+    verbs = (
+        r"sold|sell|selling|sale|took|bought|buy|buying|purchased|purchase|"
+        r"stock(?:ed|ing)?\s+in"
+    )
     if evidence.speech == "purchase":
         cost_match = _PURCHASE_COST_OF_RE.search(text)
         if cost_match is not None:
@@ -827,7 +849,11 @@ def _extract_inventory(text: str, evidence: Evidence) -> None:
         if item is None and not vague_item:
             intransitive = _INTRANSITIVE_INVENTORY_RE.search(text)
             if intransitive is not None:
-                item, vague_item = _item_from_body(intransitive.group("body"))
+                subject_body = _clean_phrase(intransitive.group("body"))
+                if subject_body.lower() not in _SUBJECT_STOP_NAMES:
+                    candidate, candidate_vague = _item_from_body(subject_body)
+                    if candidate is None or candidate.lower() not in _SUBJECT_STOP_NAMES:
+                        item, vague_item = candidate, candidate_vague
     evidence.item = item
     evidence.vague_item = vague_item or evidence.vague_item
     polarity = inventory_polarity(text)
@@ -915,7 +941,7 @@ def _extract_partial_item(text: str, evidence: Evidence) -> None:
     if evidence.quantity_surface is None:
         return
     match = re.search(
-        rf"\b{re.escape(evidence.quantity_surface)}\s+(?P<body>.+)$",
+        rf"(?P<body>\b{re.escape(evidence.quantity_surface)}\s+.+)$",
         text,
         re.IGNORECASE,
     )
@@ -967,21 +993,27 @@ def _item_from_body(body: str) -> tuple[str | None, bool]:
     if lead is None:
         if NUMBER_RE.fullmatch(body) is not None:
             return None, False
-        stripped_pair = _clean_phrase(_PAIR_PREFIX_RE.sub("", body))
-        if stripped_pair.lower() in VAGUE_ITEMS:
+        stripped_item, _unit = strip_unit_from_item(body, after_quantity=False)
+        if not stripped_item:
+            return None, False
+        if stripped_item.lower() in VAGUE_ITEMS:
             return None, True
-        return (stripped_pair or None), False
+        return stripped_item, False
     rest = _clean_phrase(lead.group("rest"))
-    rest = _clean_phrase(_PAIR_PREFIX_RE.sub("", rest))
+    rest_item, _unit = strip_unit_from_item(rest, after_quantity=True)
+    if not rest_item:
+        return None, False
     for _ in range(2):
-        stripped = _ITEM_FILLER_LEAD_RE.sub("", rest)
-        if stripped == rest:
+        stripped = _ITEM_FILLER_LEAD_RE.sub("", rest_item)
+        if stripped == rest_item:
             break
-        rest = _clean_phrase(stripped)
-    rest = _clean_phrase(_PAIR_PREFIX_RE.sub("", rest))
-    if rest.lower() in VAGUE_ITEMS:
+        rest_item = _clean_phrase(stripped)
+    rest_item, _unit2 = strip_unit_from_item(rest_item, after_quantity=False)
+    if not rest_item:
+        return None, False
+    if rest_item.lower() in VAGUE_ITEMS:
         return None, True
-    return (rest or None), False
+    return rest_item, False
 
 
 def _named_party(text: str, preposition: str) -> str | None:

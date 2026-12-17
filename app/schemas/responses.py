@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.interpreter.normalization import MAX_AMOUNT, MAX_QUANTITY
 
 EventType = Literal[
     "sale",
@@ -122,7 +126,20 @@ class TranscribeResponse(BaseModel):
     text: str
 
 
+def _is_finite_within(value: int | float | None, limit: Decimal) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    parsed = Decimal(value) if isinstance(value, int) else Decimal(str(value))
+    return parsed.is_finite() and abs(parsed) <= limit
+
+
 def _check_ranges(event_type: str, data: EventData) -> None:
+    if data.quantity is not None and not _is_finite_within(data.quantity, MAX_QUANTITY):
+        raise ValueError("quantity must be finite and within allowed limits")
+    if data.amount is not None and not _is_finite_within(data.amount, MAX_AMOUNT):
+        raise ValueError("amount must be finite and within allowed limits")
     if event_type in {"sale", "purchase"}:
         if data.quantity is None or data.quantity <= 0 or data.amount is None or data.amount <= 0:
             raise ValueError("sale and purchase need a positive quantity and amount")

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
+
+from app.interpreter.normalization import MAX_AMOUNT, MAX_QUANTITY
 
 EventTypeName = Literal[
     "sale",
@@ -66,14 +69,43 @@ class LLMRaw(BaseModel):
     @field_validator("quantity", "amount", "unit_price", mode="before")
     @classmethod
     def reject_non_finite(cls, value: object) -> object:
-        if value is None or isinstance(value, str) and not value.strip():
+        if value is None or (isinstance(value, str) and not value.strip()):
             return None
         if isinstance(value, bool):
             raise ValueError("boolean is not a number")
-        if isinstance(value, int | float) and value != value:
+        if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("number is not finite")
-        if isinstance(value, float) and value in {float("inf"), float("-inf")}:
+        if isinstance(value, str):
+            try:
+                parsed = Decimal(value.strip())
+            except InvalidOperation as exc:
+                raise ValueError("number is not valid") from exc
+            if not parsed.is_finite():
+                raise ValueError("number is not finite")
+        return value
+
+    @field_validator("quantity", mode="after")
+    @classmethod
+    def check_quantity_bounds(cls, value: int | float | None) -> int | float | None:
+        if value is None:
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("number is not finite")
+        parsed = Decimal(value) if isinstance(value, int) else Decimal(str(value))
+        if not parsed.is_finite() or abs(parsed) > MAX_QUANTITY:
+            raise ValueError("quantity exceeds allowed limit")
+        return value
+
+    @field_validator("amount", "unit_price", mode="after")
+    @classmethod
+    def check_amount_bounds(cls, value: int | float | None) -> int | float | None:
+        if value is None:
+            return None
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("number is not finite")
+        parsed = Decimal(value) if isinstance(value, int) else Decimal(str(value))
+        if not parsed.is_finite() or abs(parsed) > MAX_AMOUNT:
+            raise ValueError("amount exceeds allowed limit")
         return value
 
 
