@@ -18,8 +18,10 @@ EventType = Literal[
     "purchase",
     "inventory_adjustment",
     "customer_debt",
+    "debt_payment",
 ]
 DebtDirection = Literal["owed_to_business", "owed_by_business"]
+ChangeValue = int | float | str | None
 
 _REQUIRED: dict[str, set[str]] = {
     "sale": {"item", "quantity", "amount"},
@@ -27,20 +29,27 @@ _REQUIRED: dict[str, set[str]] = {
     "purchase": {"item", "quantity", "amount"},
     "inventory_adjustment": {"item", "quantity", "reason"},
     "customer_debt": {"customer", "amount", "direction"},
+    "debt_payment": {"customer", "amount"},
 }
 _ALLOWED: dict[str, set[str]] = {
-    "sale": {"item", "quantity", "amount", "currency", "customer", "date"},
+    "sale": {"item", "quantity", "amount", "currency", "customer", "paid_amount", "date"},
     "expense": {"description", "amount", "currency", "category", "date"},
     "purchase": {"item", "quantity", "amount", "currency", "supplier", "date"},
     "inventory_adjustment": {"item", "quantity", "reason", "date"},
     "customer_debt": {"customer", "amount", "direction", "currency", "date"},
+    "debt_payment": {"customer", "amount", "currency", "date", "note"},
 }
 _INTERNAL_TERMS = (
     "amount_scope",
     "owed_to_business",
     "owed_by_business",
     "create_event",
+    "update_event",
     "event_type",
+    "event_id",
+    "recent_event",
+    "paid_amount",
+    "debt_payment",
     "vague_",
 )
 
@@ -53,12 +62,36 @@ class EventData(BaseModel):
     amount: int | float | None = None
     currency: str | None = None
     customer: str | None = None
+    paid_amount: int | float | None = None
     supplier: str | None = None
     description: str | None = None
     category: str | None = None
     reason: str | None = None
     direction: DebtDirection | None = None
     date: str | None = None
+    note: str | None = None
+
+
+def _validate_event_contract(event_type: str, data: EventData) -> None:
+    present = {key for key, value in data.model_dump().items() if value is not None}
+    required = _REQUIRED[event_type]
+    allowed = _ALLOWED[event_type]
+    if not required <= present or not present <= allowed:
+        raise ValueError("event data does not match the backend contract")
+    _check_ranges(event_type, data)
+    if data.currency is not None and (
+        data.currency == "BIRR" or re.fullmatch(r"[A-Z]{3}", data.currency) is None
+    ):
+        raise ValueError("currency must be an ISO code")
+    if data.date is not None:
+        date.fromisoformat(data.date)
+
+
+def _check_user_facing_text(text: str, label: str) -> None:
+    lowered = text.lower()
+    for term in _INTERNAL_TERMS:
+        if term in lowered:
+            raise ValueError(f"{label} exposed an internal term")
 
 
 class CreateEventResult(BaseModel):
@@ -70,18 +103,36 @@ class CreateEventResult(BaseModel):
 
     @model_validator(mode="after")
     def data_matches_contract(self) -> CreateEventResult:
-        present = {key for key, value in self.data.model_dump().items() if value is not None}
-        required = _REQUIRED[self.event_type]
+        _validate_event_contract(self.event_type, self.data)
+        return self
+
+
+class UpdateEventResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["update_event"]
+    event_id: str = Field(min_length=1)
+    event_type: EventType
+    data: EventData
+    changes: dict[str, dict[Literal["from", "to"], ChangeValue]]
+    message: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def update_matches_contract(self) -> UpdateEventResult:
+        if not self.event_id.strip():
+            raise ValueError("event_id must not be blank")
+        _validate_event_contract(self.event_type, self.data)
+        if not self.changes:
+            raise ValueError("update_event changes must not be empty")
         allowed = _ALLOWED[self.event_type]
-        if not required <= present or not present <= allowed:
-            raise ValueError("event data does not match the backend contract")
-        _check_ranges(self.event_type, self.data)
-        if self.data.currency is not None and (
-            self.data.currency == "BIRR" or re.fullmatch(r"[A-Z]{3}", self.data.currency) is None
-        ):
-            raise ValueError("currency must be an ISO code")
-        if self.data.date is not None:
-            date.fromisoformat(self.data.date)
+        for field_name, delta in self.changes.items():
+            if field_name not in allowed:
+                raise ValueError(
+                    f"change field {field_name!r} is not allowed for {self.event_type}"
+                )
+            if set(delta.keys()) != {"from", "to"}:
+                raise ValueError("each change entry must have exactly 'from' and 'to' keys")
+        _check_user_facing_text(self.message, "update_event message")
         return self
 
 
@@ -104,10 +155,7 @@ class ClarificationResult(BaseModel):
 
     @model_validator(mode="after")
     def question_is_user_facing(self) -> ClarificationResult:
-        lowered = self.question.lower()
-        for term in _INTERNAL_TERMS:
-            if term in lowered:
-                raise ValueError("clarification exposed an internal term")
+        _check_user_facing_text(self.question, "clarification")
         if self.reply_kind != "busy" and len(self.missing_fields) == 0:
             raise ValueError("clarification missing_fields must not be empty")
         if self.options is not None and len(self.options) == 0:
@@ -118,7 +166,7 @@ class ClarificationResult(BaseModel):
 
 
 InterpretationResult = Annotated[
-    CreateEventResult | QueryResult | ClarificationResult,
+    CreateEventResult | UpdateEventResult | QueryResult | ClarificationResult,
     Field(discriminator="type"),
 ]
 
@@ -138,14 +186,27 @@ def _is_finite_within(value: int | float | None, limit: Decimal) -> bool:
     return parsed.is_finite() and abs(parsed) <= limit
 
 
+def _to_decimal(value: int | float) -> Decimal:
+    return Decimal(value) if isinstance(value, int) else Decimal(str(value))
+
+
 def _check_ranges(event_type: str, data: EventData) -> None:
     if data.quantity is not None and not _is_finite_within(data.quantity, MAX_QUANTITY):
         raise ValueError("quantity must be finite and within allowed limits")
     if data.amount is not None and not _is_finite_within(data.amount, MAX_AMOUNT):
         raise ValueError("amount must be finite and within allowed limits")
+    if data.paid_amount is not None and not _is_finite_within(data.paid_amount, MAX_AMOUNT):
+        raise ValueError("paid_amount must be finite and within allowed limits")
     if event_type in {"sale", "purchase"}:
         if data.quantity is None or data.quantity <= 0 or data.amount is None or data.amount <= 0:
             raise ValueError("sale and purchase need a positive quantity and amount")
+        if event_type == "sale" and data.paid_amount is not None:
+            paid = _to_decimal(data.paid_amount)
+            total = _to_decimal(data.amount)
+            if paid < 0 or paid > total:
+                raise ValueError("paid_amount must satisfy 0 <= paid_amount <= amount")
+            if paid < total and not (data.customer and data.customer.strip()):
+                raise ValueError("credit or partial-payment sale requires a customer")
     elif event_type == "expense":
         if data.amount is None or data.amount <= 0:
             raise ValueError("expense amount must be positive")
@@ -155,5 +216,12 @@ def _check_ranges(event_type: str, data: EventData) -> None:
     elif event_type == "customer_debt":
         if data.amount is None or data.amount <= 0:
             raise ValueError("debt amount must be positive")
+        if not (data.customer and data.customer.strip()):
+            raise ValueError("debt customer must not be empty")
         if data.direction not in {"owed_to_business", "owed_by_business"}:
             raise ValueError("debt direction is not allowed")
+    elif event_type == "debt_payment":
+        if data.amount is None or data.amount <= 0:
+            raise ValueError("debt payment amount must be positive")
+        if not (data.customer and data.customer.strip()):
+            raise ValueError("debt payment customer must not be empty")

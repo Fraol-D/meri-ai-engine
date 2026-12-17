@@ -8,7 +8,7 @@ The client decides whether to ask a follow-up question, ask the user to confirm,
 
 ## What it returns
 
-`POST /interpret` returns one of three results.
+`POST /interpret` returns one of four results.
 
 ### Event
 
@@ -27,7 +27,34 @@ Enough information for a backend event. The service does not confirm or record i
 }
 ```
 
-`event_type` is `sale`, `expense`, `purchase`, `inventory_adjustment`, or `customer_debt`. `data` uses the fields the Meri `POST /api/v1/events` contract already accepts.
+`event_type` is `sale`, `expense`, `purchase`, `inventory_adjustment`, `customer_debt`, or `debt_payment`. `data` uses the fields the Meri `POST /api/v1/events` contract accepts:
+
+- Credit and partial-payment sales (`on credit`, `on tab`, `will pay later`, `owes the rest`, `ዱቤ`/`በዱቤ`, `paid 600 and owes 400`) emit `event_type: "sale"` with optional `paid_amount` (`0 <= paid_amount <= amount`). When unpaid (`amount - paid_amount > 0`), `customer` is required; if omitted, the engine asks who owes the remaining balance with `missing_fields: ["customer"]`.
+- Customer repayments (`paid me`, `paid back`, `settled`, `repaid`, `ከፈለኝ`/`መለሰ`) emit `event_type: "debt_payment"` with required `customer` and `amount`, default `currency: "ETB"`, and optional `date` and `note`.
+- Plain debts without a sale (`Abebe owes me 300`) stay `customer_debt`.
+
+### Update Event
+
+Emitted only when `context.recent_event` is supplied and the user's message corrects that recent record (e.g. `"no, I meant 4"`, `"actually 600 each"`, `"the total was 2000"`, `"it was Abebe"`, `"አይ 4 ነው"`). Complete new events and queries still return `create_event` or `query`.
+
+```json
+{
+  "type": "update_event",
+  "event_id": "evt-1",
+  "event_type": "sale",
+  "data": {
+    "item": "shirts",
+    "quantity": 4,
+    "amount": 2000,
+    "currency": "ETB"
+  },
+  "changes": {
+    "quantity": {"from": 3, "to": 4},
+    "amount": {"from": 1500, "to": 2000}
+  },
+  "message": "Updated quantity from 3 to 4 and amount from 1500 to 2000 ETB."
+}
+```
 
 ### Query
 
@@ -127,6 +154,8 @@ A follow-up to a clarification can include the original utterance in `context`. 
 ```
 
 `text` remains the user's answer. Requests without `context` are unchanged. The text block the current frontend already sends (`Original user statement`, `Clarification question`, `Missing fields`, `User clarification answer`) is read the same way.
+
+For follow-up corrections of the most recently saved event in a chat session, callers can pass `context.recent_event` (`id`, `event_type`, and optional event fields such as `item`, `quantity`, `amount`, `unit_price`, `currency`, `customer`, `paid_amount`, `date`). Invalid `recent_event` payloads are ignored without failing the request.
 
 ### Status codes
 

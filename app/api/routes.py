@@ -196,7 +196,14 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
     known_items = tuple(context.known_items)
     recent_items = tuple(context.recent_items)
     known_items_total = context.known_items_total
-    if not original_text and not known_items and not recent_items and known_items_total is None:
+    recent_event = context.recent_event
+    if (
+        not original_text
+        and not known_items
+        and not recent_items
+        and known_items_total is None
+        and recent_event is None
+    ):
         return None
     previous = context.previous_result
     missing = tuple(previous.missing_fields) if previous is not None else ()
@@ -212,4 +219,5 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
         known_items=known_items,
         recent_items=recent_items,
         known_items_total=known_items_total,
+        recent_event=recent_event,
     )

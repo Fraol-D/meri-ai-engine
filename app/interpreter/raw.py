@@ -17,6 +17,7 @@ EventTypeName = Literal[
     "purchase",
     "inventory_adjustment",
     "customer_debt",
+    "debt_payment",
 ]
 AmountScope = Literal["total", "unit", "ambiguous", "absent"]
 DebtDirectionName = Literal["owed_to_business", "owed_by_business"]
@@ -27,12 +28,14 @@ class LLMRaw(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    kind: Literal["create_event", "query", "clarification"]
+    kind: Literal["create_event", "update_event", "query", "clarification"]
+    event_id: str | None = None
     event_type: EventTypeName | None = None
     item: str | None = None
     quantity: int | float | None = None
     amount: int | float | None = None
     unit_price: int | float | None = None
+    paid_amount: int | float | None = None
     amount_scope: AmountScope | None = None
     currency: str | None = None
     customer: str | None = None
@@ -42,12 +45,14 @@ class LLMRaw(BaseModel):
     reason: str | None = None
     direction: DebtDirectionName | None = None
     date: str | None = None
+    note: str | None = None
     query: str | None = None
     vague_quantity: bool = False
     vague_amount: bool = False
     vague_item: bool = False
 
     @field_validator(
+        "event_id",
         "item",
         "currency",
         "customer",
@@ -56,6 +61,7 @@ class LLMRaw(BaseModel):
         "category",
         "reason",
         "date",
+        "note",
         "query",
         mode="before",
     )
@@ -66,7 +72,7 @@ class LLMRaw(BaseModel):
             return stripped or None
         return value
 
-    @field_validator("quantity", "amount", "unit_price", mode="before")
+    @field_validator("quantity", "amount", "unit_price", "paid_amount", mode="before")
     @classmethod
     def reject_non_finite(cls, value: object) -> object:
         if value is None or (isinstance(value, str) and not value.strip()):
@@ -96,7 +102,7 @@ class LLMRaw(BaseModel):
             raise ValueError("quantity exceeds allowed limit")
         return value
 
-    @field_validator("amount", "unit_price", mode="after")
+    @field_validator("amount", "unit_price", "paid_amount", mode="after")
     @classmethod
     def check_amount_bounds(cls, value: int | float | None) -> int | float | None:
         if value is None:
@@ -113,11 +119,15 @@ class LLMRaw(BaseModel):
 class Draft:
     kind: str
     confident: bool = False
+    event_id: str | None = None
     event_type: str | None = None
     item: str | None = None
     quantity: Decimal | None = None
     amount: Decimal | None = None
     unit_price: Decimal | None = None
+    paid_amount: Decimal | None = None
+    owed_amount: Decimal | None = None
+    is_credit: bool = False
     amount_scope: str | None = None
     currency: str | None = None
     customer: str | None = None
@@ -127,6 +137,7 @@ class Draft:
     reason: str | None = None
     direction: str | None = None
     date: str | None = None
+    note: str | None = None
     query: str | None = None
     vague_quantity: bool = False
     vague_amount: bool = False
@@ -140,11 +151,13 @@ def draft_from_llm(raw: LLMRaw) -> Draft:
     return Draft(
         kind=raw.kind,
         confident=False,
+        event_id=raw.event_id,
         event_type=raw.event_type,
         item=raw.item,
         quantity=_decimal(raw.quantity),
         amount=_decimal(raw.amount),
         unit_price=_decimal(raw.unit_price),
+        paid_amount=_decimal(raw.paid_amount),
         amount_scope=raw.amount_scope,
         currency=raw.currency,
         customer=raw.customer,
@@ -154,6 +167,7 @@ def draft_from_llm(raw: LLMRaw) -> Draft:
         reason=raw.reason,
         direction=raw.direction,
         date=raw.date,
+        note=raw.note,
         query=raw.query,
         vague_quantity=raw.vague_quantity,
         vague_amount=raw.vague_amount,
