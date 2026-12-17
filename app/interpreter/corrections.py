@@ -15,11 +15,14 @@ from app.interpreter.normalization import (
     DAY_FIRST_RE,
     ISO_DATE_RE,
     MONTH_FIRST_RE,
+    addis_yesterday_iso,
     find_concrete_dates,
     normalize_currency,
 )
+from app.interpreter.numbers import UNSIGNED_NUMBER_EXPR
 from app.interpreter.rules import (
     _OMITTED_DATE_RE,
+    _YESTERDAY_DATE_RE,
     CURRENCY_RE,
     NUMBER_RE,
     RELATIVE_DATE_RE,
@@ -32,17 +35,19 @@ from app.interpreter.rules import (
 )
 from app.schemas.responses import ClarificationResult
 
-_NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+_NUMBER = UNSIGNED_NUMBER_EXPR
 _CURRENCY = (
-    r"ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp"
+    r"ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|ብር"
 )
 _SCOPE = (
     r"each(?:\s+one)?|apiece|a\s+piece|per\s+\w+|"
     r"in\s+total|all\s+together|altogether|for\s+all(?:\s+of\s+them)?|"
-    r"for\s+both(?:\s+of\s+them)?|total"
+    r"for\s+both(?:\s+of\s+them)?|total|"
+    r"እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ"
 )
 _STRONG_REJECTION = re.compile(
     r"^(?:no+\s*[,:]|no+\s+(?=i\b|the\b|that\b|this\b|it\b|they\b|those\b|"
+    r"actually\b|make\b|change\b|"
     r"quantity\b|qty\b|price\b|amount\b|item\b|date\b|\d)|nope\b|wrong\b)",
     re.IGNORECASE,
 )
@@ -53,6 +58,7 @@ _PREFACE = re.compile(
 _CUE = re.compile(
     r"^(?:"
     r"no+\s*[,:]|no+\s+(?=i\b|the\b|that\b|this\b|it\b|they\b|those\b|"
+    r"actually\b|make\b|change\b|"
     r"quantity\b|qty\b|price\b|amount\b|item\b|date\b|\d)|"
     r"nope\b[\s,:-]*|wrong\b[\s,:-]*|"
     r"actually\b[\s,:-]*|correction\b[\s,:-]*|instead\b[\s,:-]*|"
@@ -94,8 +100,26 @@ _THEY_WERE_PRICE = re.compile(
     rf"(?:\s+(?P<scope>{_SCOPE}))?\s*$",
     re.IGNORECASE,
 )
+_SCOPED_MONEY_CORRECTION = re.compile(
+    rf"^(?:(?:make|change)\s+(?:it|that)\s+(?:to\s+)?|"
+    rf"(?:it(?:'s|\s+(?:is|was|should\s+be))|to|be|at|for)\s+)?"
+    rf"(?P<number>{_NUMBER})(?:\s+(?P<currency>{_CURRENCY}))?"
+    rf"\s+(?P<scope>{_SCOPE})\s*$",
+    re.IGNORECASE,
+)
+_PREFIX_SCOPED_MONEY_CORRECTION = re.compile(
+    rf"^(?P<scope>{_SCOPE})\s+(?:(?:is|was|of)\s+)?"
+    rf"(?P<number>{_NUMBER})(?:\s+(?P<currency>{_CURRENCY}))?\s*$",
+    re.IGNORECASE,
+)
+_CURRENCY_MONEY_CORRECTION = re.compile(
+    rf"^(?:(?:make|change)\s+(?:it|that)\s+(?:to\s+)?|"
+    rf"(?:it(?:'s|\s+(?:is|was|should\s+be))|to|be|at|for)\s+)?"
+    rf"(?P<number>{_NUMBER})\s+(?P<currency>{_CURRENCY})\s*$",
+    re.IGNORECASE,
+)
 _ITEM_IS = re.compile(
-    r"\b(?:the\s+)?item\s+(?:is|was|should\s+be)\s+(?P<item>[A-Za-z][\w'-]*)",
+    r"\b(?:the\s+)?item\s+(?:is|was|should\s+be)\s+(?P<item>[A-Za-z\u1200-\u137F][\w'-]*)",
     re.IGNORECASE,
 )
 _DATE_IS = re.compile(
@@ -109,7 +133,8 @@ _AND_PRICE = re.compile(
 )
 _TRADE_VERB = re.compile(
     r"\b(?:sold|sell|selling|sale|bought|buy|buying|purchased|purchase|"
-    r"spent|spend|spending|paid|pay|took)\b",
+    r"spent|spend|spending|paid|pay|took)\b"
+    r"|(?<![\u1200-\u137F])(?:ሸጥኩኝ|ሸጥኩ|ሸጨ|ሸጬ|ሸጥን|ገዛሁኝ|ገዛሁ|ገዛን)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 # A comma, semicolon, or newline can introduce a correction without a period.
@@ -121,7 +146,9 @@ _CLAUSE_BREAK = re.compile(
     r"(?<!\bactually[,;])(?<!\bcorrection[,;])(?<!\binstead[,;])"
     r"(?<!\bsorry[,;])(?<!\bwait[,;])"
     r"(?<=[,;])\s+(?=(?:nope|no|wrong|actually|correction|instead|sorry|wait|"
-    r"i\s+meant|i\s+mean)\b))",
+    r"i\s+meant|i\s+mean|"
+    r"(?:the\s+)?(?:quantity|qty|unit\s+price|price|amount|total|item|date)\s+"
+    r"(?:is|was|should\s+be|to))\b))",
     re.IGNORECASE,
 )
 _NUMERIC_ITEM = re.compile(r"\d[\d,]*(?:\.\d+)?\Z")
@@ -399,11 +426,24 @@ def _apply_clauses(base: str, clauses: list[str]) -> tuple[str | None, str | Non
             and base_evidence.money is not None
         )
     )
+    trade_with_quantity_base = (
+        base_evidence is not None
+        and base_evidence.speech in {"sale", "purchase"}
+        and base_evidence.quantity is not None
+    )
     for clause in clauses:
         parsed = _parse_clause(clause)
         strong = _STRONG_REJECTION.match(clause) is not None
         if parsed is None:
-            bare_change = _bare_number_money_change(clause) if money_only_base else None
+            bare_change = (
+                _bare_number_money_change(clause)
+                if money_only_base
+                else (
+                    _bare_number_quantity_change(clause)
+                    if trade_with_quantity_base
+                    else None
+                )
+            )
             if bare_change is not None:
                 change = change.merge(bare_change)
                 rejected = False
@@ -425,6 +465,21 @@ def _apply_clauses(base: str, clauses: list[str]) -> tuple[str | None, str | Non
     if rejected or not change.any():
         return (None, ambiguous_number) if rejected else (base, None)
     return _rewrite(base, change), None
+
+
+def _bare_number_quantity_change(sentence: str) -> _Change | None:
+    if not (_STRONG_REJECTION.match(sentence) or _PREFACE.match(sentence)):
+        return None
+    piece = _strip_cues(sentence)
+    if not piece or _is_empty_rejection(piece):
+        return None
+    match = _AMBIGUOUS_NUMBER_CORRECTION.match(piece)
+    if match is None or match.groupdict().get("currency"):
+        return None
+    value = _parse_number(match.group("number"))
+    if value is None or value <= 0:
+        return None
+    return _Change(quantity=value)
 
 
 def _bare_number_money_change(sentence: str) -> _Change | None:
@@ -476,9 +531,18 @@ def _parse_clause(sentence: str) -> _Change | None:
         if value is not None and value > 0:
             change.quantity = value
             found = True
-    price = _PRICE_IS.search(piece) or _THEY_WERE_PRICE.search(piece)
+    price = (
+        _PRICE_IS.search(piece)
+        or _THEY_WERE_PRICE.search(piece)
+        or _SCOPED_MONEY_CORRECTION.match(piece)
+        or _PREFIX_SCOPED_MONEY_CORRECTION.match(piece)
+    )
     if price is not None:
         found = _read_money(change, price, price_scope=True) or found
+    if change.money is None:
+        cur_money = _CURRENCY_MONEY_CORRECTION.match(piece)
+        if cur_money is not None:
+            found = _read_money(change, cur_money, price_scope=True) or found
     amount = _AMOUNT_IS.search(piece)
     if amount is not None and change.money is None:
         found = _read_money(change, amount, price_scope=False) or found
@@ -503,7 +567,7 @@ def _read_money(change: _Change, match: re.Match[str], *, price_scope: bool) -> 
         change.currency_surface = re.sub(r"\s+", " ", currency).strip()
     scope = match.groupdict().get("scope") or ""
     normalized = re.sub(r"\s+", " ", scope).strip().lower()
-    if price_scope and normalized in {"total", "in total", "altogether"}:
+    if price_scope and normalized and TOTAL_RE.fullmatch(normalized) is not None:
         change.scope = "total"
     elif price_scope and normalized:
         change.scope = "unit"
@@ -527,6 +591,11 @@ def _read_date(change: _Change, piece: str) -> bool:
     if relative is not None:
         change.relative_phrase = relative.group(0)
         change.date = None
+        change.clear_date = False
+        return True
+    if _YESTERDAY_DATE_RE.search(rest) is not None:
+        change.date = addis_yesterday_iso()
+        change.relative_phrase = None
         change.clear_date = False
         return True
     if _OMITTED_DATE_RE.search(rest) is not None:
@@ -763,6 +832,7 @@ def _strip_dates(text: str) -> str:
     text = MONTH_FIRST_RE.sub(" ", text)
     text = DAY_FIRST_RE.sub(" ", text)
     text = RELATIVE_DATE_RE.sub(" ", text)
+    text = _YESTERDAY_DATE_RE.sub(" ", text)
     text = _OMITTED_DATE_RE.sub(" ", text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
@@ -772,12 +842,15 @@ def _role_span(text: str, role: str) -> tuple[int, int] | None:
     for match in NUMBER_RE.finditer(text):
         if _covered(match.span(), occupied):
             continue
+        before = text[max(0, match.start() - 24) : match.start()]
+        if match.group(1).lower() == "one" and re.search(r"\beach\s*$", before, re.IGNORECASE):
+            continue
         after = text[match.end() : match.end() + 32]
-        before = text[max(0, match.start() - 12) : match.start()]
-        money = _is_money(before, after)
+        full_before = text[: match.start()]
+        money = _is_money(before, after, full_before)
         if role == "money" and money:
             return match.span()
-        if role == "quantity" and not money and re.match(r"\s+[A-Za-z]", after):
+        if role == "quantity" and not money and re.match(r"\s+[A-Za-z\u1200-\u137F]", after):
             return match.span()
     return None
 
@@ -815,6 +888,9 @@ def _date_suffix(base: str) -> str:
     relative = RELATIVE_DATE_RE.search(base)
     if relative is not None:
         return f" {relative.group(0)}"
+    yesterday = _YESTERDAY_DATE_RE.search(base)
+    if yesterday is not None:
+        return f" {yesterday.group(0)}"
     omitted = _OMITTED_DATE_RE.search(base)
     if omitted is not None:
         return f" {omitted.group(0)}"

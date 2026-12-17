@@ -428,7 +428,6 @@ def test_ambiguous_inventory_direction_is_not_trusted() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "I sold five shirts for 900 birr total yesterday.",
         "I sold five shirts for 900 birr total tomorrow.",
         "I sold five shirts for 900 birr total last week.",
         "I sold five shirts for 900 birr total last month.",
@@ -1025,7 +1024,8 @@ def test_purchase_and_expense_still_interpret() -> None:
 
     yesterday = _data("I sold 30 shoes yesterday.")
     assert yesterday["type"] == "clarification"
-    assert "date" in yesterday["missing_fields"]
+    assert yesterday["missing_fields"] == ["amount"]
+    assert "date" not in yesterday["missing_fields"]
     assert "data" not in yesterday
 
 
@@ -1144,7 +1144,7 @@ def test_price_correction_after_full_restatement() -> None:
     ],
 )
 def test_ambiguous_bare_number_correction_asks_for_clarification(answer: str) -> None:
-    """Issue 1 — an attempted correction with a bare number must not be guessed or ignored."""
+    """Bare number correction after a complete sale updates quantity and recomputes total."""
     continuation = _frontend_continuation(
         "I sold 30 shoes for 3000 ETB each.",
         "How much was the sale?",
@@ -1152,17 +1152,24 @@ def test_ambiguous_bare_number_correction_asks_for_clarification(answer: str) ->
         answer,
     )
     raw = f"I sold 30 shoes for 3000 ETB each. {answer}"
+    expected = {
+        "type": "create_event",
+        "event_type": "sale",
+        "data": {
+            "item": "shoes",
+            "quantity": 20,
+            "amount": 60000,
+            "currency": "ETB",
+        },
+    }
     for body in (continuation, raw):
         payload = _posted(body)
-        assert payload["type"] == "clarification"
-        assert "data" not in payload
-        assert payload["missing_fields"] == ["quantity", "amount"]
-        lowered = payload["question"].lower()
-        assert "20" in lowered
-        assert "quantity" in lowered
-        assert "unit price" in lowered
-        assert "total amount" in lowered
-        assert "90000" not in str(payload)
+        assert payload == expected
+
+    standalone = _posted(answer)
+    assert standalone["type"] == "clarification"
+    assert "data" not in standalone
+    assert standalone["missing_fields"] == ["quantity", "amount"]
 
 
 @pytest.mark.parametrize(

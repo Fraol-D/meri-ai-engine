@@ -74,7 +74,7 @@ def test_month_name_date_is_normalized() -> None:
 
 
 def test_relative_date_is_not_turned_into_today() -> None:
-    payload = _dump("I sold five shirts for 900 birr total yesterday.")
+    payload = _dump("I sold five shirts for 900 birr total two days ago.")
     assert payload["type"] == "clarification"
     assert "date" in payload["missing_fields"]
     assert date.today().isoformat() not in payload["question"]

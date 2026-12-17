@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_AMOUNT = Decimal("1000000000000")
 MAX_QUANTITY = Decimal("1000000000")
@@ -14,6 +15,7 @@ _CURRENCY = {
     "br": "ETB",
     "etb": "ETB",
     "ethiopian birr": "ETB",
+    "ብር": "ETB",
     "usd": "USD",
     "dollar": "USD",
     "dollars": "USD",
@@ -77,9 +79,59 @@ def normalize_currency(surface: str | None) -> str | None:
 def currency_display(surface: str, code: str) -> str:
     if code == "ETB" and surface.lower() != "etb":
         return re.sub(r"\s+", " ", surface).strip().lower()
-    if len(surface) == 3 and surface.isalpha():
+    if len(surface) == 3 and surface.isalpha() and surface.isascii():
         return surface.upper()
     return surface
+
+
+def _addis_timezone() -> tzinfo:
+    try:
+        return ZoneInfo("Africa/Addis_Ababa")
+    except ZoneInfoNotFoundError:
+        return timezone(timedelta(hours=3), name="EAT")
+
+
+def addis_today() -> date:
+    """Return today's calendar date in Africa/Addis_Ababa."""
+    return datetime.now(_addis_timezone()).date()
+
+
+def addis_yesterday_iso() -> str:
+    """Return yesterday's calendar date (YYYY-MM-DD) in Africa/Addis_Ababa."""
+    return (addis_today() - timedelta(days=1)).isoformat()
+
+
+def apply_discount(
+    gross: Decimal,
+    *,
+    percent: Decimal | None = None,
+    fixed: Decimal | None = None,
+) -> Decimal:
+    """Apply an explicit percentage or fixed discount without ever producing <= 0."""
+    if not gross.is_finite() or gross <= 0 or gross > MAX_AMOUNT:
+        raise ArithmeticSafetyError("gross amount must be positive")
+    if percent is not None:
+        if not percent.is_finite() or percent <= 0 or percent >= Decimal("100"):
+            raise ArithmeticSafetyError("discount percentage must be between 0 and 100")
+        try:
+            net = gross * (Decimal("100") - percent) / Decimal("100")
+        except InvalidOperation as exc:
+            raise ArithmeticSafetyError("discount calculation failed") from exc
+    elif fixed is not None:
+        if not fixed.is_finite() or fixed <= 0 or fixed >= gross:
+            raise ArithmeticSafetyError("fixed discount must be positive and less than total")
+        try:
+            net = gross - fixed
+        except InvalidOperation as exc:
+            raise ArithmeticSafetyError("discount calculation failed") from exc
+    else:
+        return gross
+    if not net.is_finite() or net <= 0 or net > MAX_AMOUNT:
+        raise ArithmeticSafetyError("discounted total is not usable")
+    exponent = net.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -2:
+        net = net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return net
 
 
 def multiply_unit_price(quantity: Decimal, unit_price: Decimal) -> Decimal:
