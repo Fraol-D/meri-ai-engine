@@ -410,7 +410,24 @@ def test_voice_model_override_and_default_from_gemini_model(
     assert created_override[0].models.calls[0]["model"] == "gemini-2.5-flash-voice"
 
 
-@pytest.mark.parametrize("bad_duration", ["0", "-1", "-500", "60001", "999999", "not-a-number"])
+@pytest.mark.parametrize(
+    "bad_duration",
+    [
+        "-0",
+        "-1",
+        "-500",
+        "60001",
+        "999999",
+        "not-a-number",
+        "nan",
+        "NaN",
+        "inf",
+        "-inf",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+    ],
+)
 def test_invalid_duration_ms_returns_400(bad_duration: str) -> None:
     client = TestClient(create_app(provider=None))
     response = client.post(
@@ -422,7 +439,7 @@ def test_invalid_duration_ms_returns_400(bad_duration: str) -> None:
     assert response.json() == {"error": "invalid_audio"}
 
 
-@pytest.mark.parametrize("valid_duration", ["1", "4500", "60000", ""])
+@pytest.mark.parametrize("valid_duration", ["0", "0.0", "  0  ", "1", "4500", "60000", "", "   "])
 def test_valid_duration_ms_is_accepted(
     monkeypatch: pytest.MonkeyPatch,
     valid_duration: str,

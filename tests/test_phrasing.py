@@ -72,7 +72,7 @@ def _interpret(
                 "type": "create_event",
                 "event_type": "sale",
                 "data": {
-                    "item": "kilos of coffee",
+                    "item": "coffee",
                     "quantity": 3,
                     "amount": 600,
                     "currency": "ETB",
@@ -123,7 +123,7 @@ def _interpret(
                 "type": "create_event",
                 "event_type": "purchase",
                 "data": {
-                    "item": "kg of sugar",
+                    "item": "sugar",
                     "quantity": 50,
                     "amount": 6000,
                     "currency": "ETB",

@@ -379,8 +379,8 @@ def test_clear_inventory_losses_are_negative() -> None:
         "quantity": -3,
         "reason": "removed",
     }
-    assert _data("I broke 4 items.")["data"] == {
-        "item": "items",
+    assert _data("I broke 4 glasses.")["data"] == {
+        "item": "glasses",
         "quantity": -4,
         "reason": "broken",
     }

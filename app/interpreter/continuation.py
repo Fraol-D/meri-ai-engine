@@ -16,13 +16,16 @@ from app.interpreter.corrections import (
 )
 from app.interpreter.normalization import find_concrete_dates, mask_spans
 from app.interpreter.rules import (
+    _INVENTORY_VALUE_QUERY_RE,
     NUMBER_RE,
     TOTAL_RE,
     UNIT_CUE_RE,
+    VAGUE_ITEMS,
     _is_money,
     _parse_number,
     analyze,
 )
+from app.interpreter.units import UNIT_WORDS, is_unit_word
 
 # The production frontend posts one string. It has no context object.
 _FRONTEND_CONTINUATION_RE = re.compile(
@@ -73,7 +76,8 @@ _NEW_REQUEST_RE = re.compile(
     r"^(?:how\b|what(?:'s|s)?\b|who\b|where\b|when\b|which\b|why\b|"
     r"(?:did|do|have|am|is|are)\s+(?:i|we|you|there)\b|"
     r"(?:i|we)\s+(?:just\s+|have\s+|had\s+)?"
-    r"(?:sold|bought|spent|lost|found|owe|paid|purchased)\b|"
+    r"(?:sold|bought|spent|lost|found|owe|paid|purchased|stocked\s+in)\b|"
+    r"stock(?:ed|ing)?\s+in\b|"
     r"(?:record|add)\s+|"
     r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|"
     r"thanks|thank\s+you|yo|sup)\b)",
@@ -121,11 +125,13 @@ _UNIT_CUES = {
 
 @dataclass(frozen=True)
 class Continuation:
-    """Original utterance supplied by the caller for this one request."""
+    """Original utterance and optional item context supplied by the caller."""
 
-    original_text: str
+    original_text: str = ""
     missing_fields: tuple[str, ...] = ()
     question: str | None = None
+    known_items: tuple[str, ...] = ()
+    recent_items: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -305,6 +311,11 @@ def _compose_single(
             return _ComposeResult(attached)
 
     if analyze(cleaned_answer).money is None:
+        names = {field.strip().lower() for field in missing if field.strip()}
+        if "item" in names:
+            attached_item = _attach_item(original, cleaned_answer)
+            if attached_item is not None:
+                return _ComposeResult(attached_item)
         base = original.rstrip().rstrip(".!?")
         return _ComposeResult(f"{base}. {answer.rstrip('.!?')}.")
 
@@ -577,7 +588,11 @@ def _replace_money_preserving_scope(original: str, number_surface: str) -> str:
 
 
 def _is_new_request(answer: str) -> bool:
-    return _NEW_REQUEST_RE.match(answer.strip()) is not None
+    stripped = answer.strip()
+    return (
+        _NEW_REQUEST_RE.match(stripped) is not None
+        or _INVENTORY_VALUE_QUERY_RE.match(stripped) is not None
+    )
 
 
 def _is_unrelated_conversational(answer: str) -> bool:
@@ -643,3 +658,38 @@ def _attach_price(original: str, phrase: str) -> str:
     if re.search(r"\b(?:for|at)\b", base, re.IGNORECASE):
         return f"{base} {phrase}."
     return f"{base} for {phrase}."
+
+
+_UNIT_ALT = "|".join(sorted(UNIT_WORDS, key=len, reverse=True))
+_QTY_UNIT_RE = re.compile(
+    rf"(?P<qty>{NUMBER_RE.pattern})\s+(?P<unit>{_UNIT_ALT})\b(?:\s+of\b)?",
+    re.IGNORECASE,
+)
+
+
+def _attach_item(original: str, answer: str) -> str | None:
+    """Insert a clarified item name into an utterance whose item was missing."""
+    candidate = re.sub(r"\s+", " ", answer).strip(" \t\r\n.,!?:;\"'")
+    if not candidate or len(candidate) > 80:
+        return None
+    if is_unit_word(candidate) or candidate.lower() in VAGUE_ITEMS:
+        return None
+    if NUMBER_RE.search(candidate) is not None:
+        return None
+    ev = analyze(original)
+    if ev.speech not in {"sale", "purchase", "inventory_adjustment"} or ev.item:
+        return None
+    qty_unit = _QTY_UNIT_RE.search(original)
+    if qty_unit is not None:
+        rewritten = (
+            f"{original[:qty_unit.end()]} of {candidate}{original[qty_unit.end():]}"
+            if not qty_unit.group(0).lower().endswith(" of")
+            else f"{original[:qty_unit.end()]} {candidate}{original[qty_unit.end():]}"
+        )
+        return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+    if ev.quantity_surface:
+        pattern = re.compile(rf"\b({re.escape(ev.quantity_surface)})\b", re.IGNORECASE)
+        if pattern.search(original) is not None:
+            rewritten = pattern.sub(f"\\1 {candidate}", original, count=1)
+            return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+    return None

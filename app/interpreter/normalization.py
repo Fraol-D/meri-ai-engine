@@ -84,6 +84,8 @@ def currency_display(surface: str, code: str) -> str:
 
 def multiply_unit_price(quantity: Decimal, unit_price: Decimal) -> Decimal:
     """Convert an explicit unit price into one transaction total."""
+    if not quantity.is_finite() or not unit_price.is_finite():
+        raise ArithmeticSafetyError("quantity and unit price must be finite")
     if quantity <= 0 or unit_price <= 0:
         raise ArithmeticSafetyError("quantity and unit price must be positive")
     if abs(quantity) > MAX_QUANTITY or unit_price > MAX_AMOUNT:
@@ -101,6 +103,8 @@ def multiply_unit_price(quantity: Decimal, unit_price: Decimal) -> Decimal:
 
 
 def to_json_number(value: Decimal) -> int | float:
+    if not value.is_finite():
+        raise ArithmeticSafetyError("number is not finite")
     integral = value.to_integral_value(rounding=ROUND_HALF_UP)
     if value == integral:
         return int(integral)
