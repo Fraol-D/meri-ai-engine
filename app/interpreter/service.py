@@ -12,6 +12,7 @@ from app.interpreter.continuation import (
 )
 from app.interpreter.corrections import replacement_clarification
 from app.interpreter.followup import try_followup_correction
+from app.interpreter.multi_item import multi_item_cancel_clarification
 from app.interpreter.raw import Draft
 from app.interpreter.rules import analyze, draft_from_evidence
 from app.interpreter.validation import (
@@ -113,6 +114,8 @@ def interpret_text(
             return followup
 
     resolved = resolve_utterance(text, continuation)
+    if resolved.cancelled_multi_item:
+        return multi_item_cancel_clarification(language=language)
     if resolved.unrelated_message:
         return unknown_clarification()
     if resolved.unresolved_correction:
@@ -156,4 +159,5 @@ def interpret_text(
         known_items_total=effective_known_total,
         confirmed_new_item=resolved.confirmed_new_item,
         recent_event=effective_recent_event,
+        language=language,
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -31,31 +32,77 @@ _CURRENCY = {
 
 _MONTHS = {
     "january": 1,
+    "jan": 1,
     "february": 2,
+    "feb": 2,
     "march": 3,
+    "mar": 3,
     "april": 4,
+    "apr": 4,
     "may": 5,
     "june": 6,
+    "jun": 6,
     "july": 7,
+    "jul": 7,
     "august": 8,
+    "aug": 8,
     "september": 9,
+    "sept": 9,
+    "sep": 9,
     "october": 10,
+    "oct": 10,
     "november": 11,
+    "nov": 11,
     "december": 12,
+    "dec": 12,
 }
+_MONTH_NAMES = {
+    1: "January",
+    2: "February",
+    3: "March",
+    4: "April",
+    5: "May",
+    6: "June",
+    7: "July",
+    8: "August",
+    9: "September",
+    10: "October",
+    11: "November",
+    12: "December",
+}
+_MONTH_TOKEN = (
+    r"january|jan\.?|february|feb\.?|march|mar\.?|april|apr\.?|may|"
+    r"june|jun\.?|july|jul\.?|august|aug\.?|september|sept\.?|sep\.?|"
+    r"october|oct\.?|november|nov\.?|december|dec\.?"
+)
 
-ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{1,2}-\d{1,2})\b")
+SLASH_DATE_RE = re.compile(
+    r"(?<!\d)(\d{1,2}/\d{1,2}/\d{4}|\d{4}/\d{1,2}/\d{1,2})(?!\d)"
+)
 MONTH_FIRST_RE = re.compile(
-    r"\b(january|february|march|april|may|june|july|august|september|october|november|december)"
-    r"\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+    rf"\b({_MONTH_TOKEN})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(\d{{4}}))?\b",
     re.IGNORECASE,
 )
 DAY_FIRST_RE = re.compile(
-    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+"
-    r"(january|february|march|april|may|june|july|august|september|october|november|december)"
-    r",?\s+(\d{4})\b",
+    rf"(?<![\d.-])\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_TOKEN})(?:,?\s+(\d{{4}}))?\b",
     re.IGNORECASE,
 )
+_MODAL_MAY_FOLLOW_RE = re.compile(
+    r"^\s+(?:be|have|not|also|want|need|come|go|get|take|give|make|sell|buy)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class DateScanResult:
+    """Result of scanning concrete calendar dates (valid or invalid) in text."""
+
+    iso_date: str | None = None
+    invalid: bool = False
+    invalid_surface: str | None = None
+    invalid_label: str | None = None
+    spans: list[tuple[int, int]] = field(default_factory=list)
 
 
 class ArithmeticSafetyError(ValueError):
@@ -180,55 +227,152 @@ def _build_date(year: int, month: int, day: int) -> str | None:
         return None
 
 
+def is_future_date(iso_date: str) -> bool:
+    """Return True when iso_date is a valid ISO calendar date strictly after addis_today()."""
+    parsed = parse_iso_date(iso_date)
+    if parsed is None:
+        return False
+    return date.fromisoformat(parsed) > addis_today()
+
+
+def _spans_overlap(span: tuple[int, int], existing: list[tuple[int, int]]) -> bool:
+    start, end = span
+    return any(start < ex_end and ex_start < end for ex_start, ex_end in existing)
+
+
+def _parse_slash_date(raw: str) -> str | None:
+    parts = raw.split("/")
+    if len(parts) != 3:
+        return None
+    a, b, c = int(parts[0]), int(parts[1]), int(parts[2])
+    if len(parts[0]) == 4:
+        return _build_date(a, b, c)
+    if a == 0 or b == 0:
+        return None
+    if 1 <= b <= 12:
+        return _build_date(c, b, a)
+    if 1 <= a <= 12:
+        return _build_date(c, a, b)
+    return None
+
+
+def scan_concrete_dates(text: str) -> DateScanResult:
+    """Scan concrete dates (ISO, slash, month-day, day-month) including invalid ones."""
+    spans: list[tuple[int, int]] = []
+    found: list[str] = []
+    invalid = False
+    invalid_surface: str | None = None
+    invalid_label: str | None = None
+    default_year = addis_today().year
+
+    for match in ISO_DATE_RE.finditer(text):
+        span = match.span()
+        if _spans_overlap(span, spans):
+            continue
+        spans.append(span)
+        raw = match.group(1)
+        parts = raw.split("-")
+        parsed = _build_date(int(parts[0]), int(parts[1]), int(parts[2]))
+        if parsed is None:
+            invalid = True
+            if invalid_surface is None:
+                invalid_surface = raw
+                invalid_label = f'"{raw}"'
+        else:
+            found.append(parsed)
+
+    for match in SLASH_DATE_RE.finditer(text):
+        span = match.span()
+        if _spans_overlap(span, spans):
+            continue
+        spans.append(span)
+        raw = match.group(1)
+        parsed = _parse_slash_date(raw)
+        if parsed is None:
+            invalid = True
+            if invalid_surface is None:
+                invalid_surface = raw
+                invalid_label = f'"{raw}"'
+        else:
+            found.append(parsed)
+
+    for match in MONTH_FIRST_RE.finditer(text):
+        span = match.span()
+        if _spans_overlap(span, spans):
+            continue
+        month_key = match.group(1).rstrip(".").lower()
+        month = _MONTHS[month_key]
+        day = int(match.group(2))
+        year = int(match.group(3)) if match.group(3) else default_year
+        spans.append(span)
+        parsed = _build_date(year, month, day)
+        if parsed is None:
+            invalid = True
+            if invalid_surface is None:
+                invalid_surface = match.group(0)
+                invalid_label = f"{_MONTH_NAMES[month]} {day}"
+        else:
+            found.append(parsed)
+
+    for match in DAY_FIRST_RE.finditer(text):
+        span = match.span()
+        if _spans_overlap(span, spans):
+            continue
+        month_key = match.group(2).rstrip(".").lower()
+        if (
+            month_key == "may"
+            and match.group(3) is None
+            and _MODAL_MAY_FOLLOW_RE.match(text[match.end() :]) is not None
+        ):
+            continue
+        month = _MONTHS[month_key]
+        day = int(match.group(1))
+        year = int(match.group(3)) if match.group(3) else default_year
+        spans.append(span)
+        parsed = _build_date(year, month, day)
+        if parsed is None:
+            invalid = True
+            if invalid_surface is None:
+                invalid_surface = match.group(0)
+                invalid_label = f"{_MONTH_NAMES[month]} {day}"
+        else:
+            found.append(parsed)
+
+    unique = list(dict.fromkeys(found))
+    if invalid:
+        return DateScanResult(
+            iso_date=None,
+            invalid=True,
+            invalid_surface=invalid_surface,
+            invalid_label=invalid_label,
+            spans=spans,
+        )
+    if len(unique) > 1:
+        return DateScanResult(iso_date=None, invalid=True, spans=spans)
+    if len(unique) == 1:
+        return DateScanResult(iso_date=unique[0], invalid=False, spans=spans)
+    return DateScanResult(iso_date=None, invalid=False, spans=spans)
+
+
 def find_concrete_dates(text: str) -> tuple[str | None, bool, list[tuple[int, int]]]:
     """Return one ISO date, whether the date text was invalid, and spans to mask.
 
     Relative phrases are not converted here.
     """
-    spans: list[tuple[int, int]] = []
-    found: list[str] = []
-    invalid = False
+    result = scan_concrete_dates(text)
+    return result.iso_date, result.invalid, result.spans
 
-    for match in ISO_DATE_RE.finditer(text):
-        spans.append(match.span())
-        parsed = parse_iso_date(match.group(1))
-        if parsed is None:
-            invalid = True
-        else:
-            found.append(parsed)
 
-    for match in MONTH_FIRST_RE.finditer(text):
-        spans.append(match.span())
-        parsed = _build_date(
-            int(match.group(3)),
-            _MONTHS[match.group(1).lower()],
-            int(match.group(2)),
-        )
-        if parsed is None:
-            invalid = True
-        else:
-            found.append(parsed)
-
-    for match in DAY_FIRST_RE.finditer(text):
-        spans.append(match.span())
-        parsed = _build_date(
-            int(match.group(3)),
-            _MONTHS[match.group(2).lower()],
-            int(match.group(1)),
-        )
-        if parsed is None:
-            invalid = True
-        else:
-            found.append(parsed)
-
-    unique = list(dict.fromkeys(found))
-    if len(unique) > 1:
-        return None, True, spans
-    if invalid and not unique:
-        return None, True, spans
-    if len(unique) == 1:
-        return unique[0], False, spans
-    return None, False, spans
+def strip_concrete_dates(text: str) -> str:
+    """Remove concrete dates (and immediately preceding 'on'/'dated') from text."""
+    spans = sorted(scan_concrete_dates(text).spans, key=lambda s: s[0], reverse=True)
+    updated = text
+    for start, end in spans:
+        prefix = updated[:start]
+        prep = re.search(r"\b(?:on|dated)\s+$", prefix, re.IGNORECASE)
+        cut_start = prep.start() if prep is not None else start
+        updated = updated[:cut_start] + " " + updated[end:]
+    return re.sub(r"\s{2,}", " ", updated).strip()
 
 
 def mask_spans(text: str, spans: list[tuple[int, int]]) -> str:

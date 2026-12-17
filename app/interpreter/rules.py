@@ -14,6 +14,7 @@ from app.interpreter.normalization import (
     find_concrete_dates,
     mask_spans,
     normalize_currency,
+    scan_concrete_dates,
 )
 from app.interpreter.numbers import (
     NUMBER_EXPR,
@@ -112,13 +113,23 @@ _YESTERDAY_DATE_RE = re.compile(
     r"\byesterday\b|(?<![\u1200-\u137F])(?:ትናንትና|ትላንትና|ትናንት|ትላንት)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
+# Future relative dates that refer to a day after addis_today().
+FUTURE_RELATIVE_DATE_RE = re.compile(
+    rf"\b(?:tomorrow|"
+    rf"next\s+(?:{_WEEKDAY}|week|month|year)|"
+    rf"in\s+{_RELATIVE_COUNT}\s+(?:day|week|month|year)s?)\b"
+    r"|(?<![\u1200-\u137F])(?:ነገ|የሚቀጥለው\s+(?:ሳምንት|ወር|ዓመት))(?![\u1200-\u137F])",
+    re.IGNORECASE,
+)
 # Dates this service cannot resolve without an explicit calendar date. They stay
 # a clarification, including when they appear beside today or tonight.
 RELATIVE_DATE_RE = re.compile(
     rf"\b(?:tomorrow|this morning|last night|the other day|"
     rf"earlier(?!\s+today\b)|"
     rf"(?:this|last|next)\s+(?:{_WEEKDAY}|week|month|year)|"
-    rf"{_RELATIVE_COUNT}\s+(?:day|week|month|year)s?\s+ago)\b",
+    rf"in\s+{_RELATIVE_COUNT}\s+(?:day|week|month|year)s?|"
+    rf"{_RELATIVE_COUNT}\s+(?:day|week|month|year)s?\s+ago)\b"
+    r"|(?<![\u1200-\u137F])(?:ነገ|የሚቀጥለው\s+(?:ሳምንት|ወር|ዓመት))(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 _SURFACE_DATE_RE = re.compile(
@@ -390,8 +401,8 @@ _COMPOUND_CLAUSE_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _INTERROGATIVE_RE = re.compile(
-    r"^(how many|how much|how|what|who|when|which|where|why|did i|do i|have i|"
-    r"am i|is there|are there|what's|whats)\b",
+    r"^(?:(?:how many|how much|how|what|who|when|which|where|why|did i|do i|have i|"
+    r"am i|is there|are there|what's|whats)\b|ስንት(?=\s))",
     re.IGNORECASE,
 )
 _INVENTORY_VALUE_QUERY_RE = re.compile(
@@ -428,6 +439,9 @@ class Evidence:
     amount_scope: str = "absent"
     date: str | None = None
     date_invalid: bool = False
+    invalid_date_surface: str | None = None
+    invalid_date_label: str | None = None
+    future_date_phrase: str | None = None
     relative_date: bool = False
     vague_quantity: bool = False
     vague_amount: bool = False
@@ -519,17 +533,31 @@ def analyze(text: str) -> Evidence:
         return evidence
 
     working = original.rstrip(".!?")
-    concrete, invalid, spans = find_concrete_dates(working)
+    date_scan = scan_concrete_dates(working)
+    concrete = date_scan.iso_date
+    invalid = date_scan.invalid
+    spans = date_scan.spans
+    future_matches = list(FUTURE_RELATIVE_DATE_RE.finditer(working))
+    future_spans = [match.span() for match in future_matches]
     unresolved_spans = [match.span() for match in RELATIVE_DATE_RE.finditer(working)]
     yesterday_spans = [match.span() for match in _YESTERDAY_DATE_RE.finditer(working)]
     omitted_spans = [match.span() for match in _OMITTED_DATE_RE.finditer(working)]
     evidence.date_invalid = invalid
+    evidence.invalid_date_surface = date_scan.invalid_surface
+    evidence.invalid_date_label = date_scan.invalid_label
     # A concrete calendar date wins over yesterday, today, and any other
     # relative phrase. Unresolved relative dates stay clarifications.
     # Yesterday resolves to Africa/Addis_Ababa yesterday; today is omitted.
-    if concrete is not None:
+    if invalid:
+        evidence.date = None
+        evidence.relative_date = False
+    elif concrete is not None:
         evidence.date = concrete
         evidence.relative_date = False
+    elif future_matches:
+        evidence.future_date_phrase = future_matches[0].group(0)
+        evidence.relative_date = True
+        evidence.date = None
     elif unresolved_spans:
         evidence.relative_date = True
         evidence.date = None
@@ -538,7 +566,10 @@ def analyze(text: str) -> Evidence:
         evidence.relative_date = False
     else:
         evidence.date = None
-    date_masked = mask_spans(working, spans + unresolved_spans + yesterday_spans + omitted_spans)
+    date_masked = mask_spans(
+        working,
+        spans + future_spans + unresolved_spans + yesterday_spans + omitted_spans,
+    )
     _extract_currency(date_masked, evidence)
     discount_spans = _extract_discount(date_masked, evidence)
     after_discount = mask_spans(date_masked, discount_spans)

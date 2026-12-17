@@ -14,16 +14,28 @@ from app.interpreter.corrections import (
     partition_corrections,
     revise_corrections,
 )
-from app.interpreter.normalization import find_concrete_dates, mask_spans
+from app.interpreter.multi_item import parse_multi_item_reply
+from app.interpreter.normalization import (
+    find_concrete_dates,
+    mask_spans,
+    scan_concrete_dates,
+    strip_concrete_dates,
+)
+from app.interpreter.references import find_reference_phrase, rewrite_reference_in_text
 from app.interpreter.rules import (
     _INVENTORY_VALUE_QUERY_RE,
+    _OMITTED_DATE_RE,
+    _YESTERDAY_DATE_RE,
+    FUTURE_RELATIVE_DATE_RE,
     NUMBER_RE,
+    RELATIVE_DATE_RE,
     TOTAL_RE,
     UNIT_CUE_RE,
     VAGUE_ITEMS,
     _is_money,
     _parse_number,
     analyze,
+    is_query,
 )
 from app.interpreter.units import UNIT_WORDS, canonical_item_key, is_unit_word
 from app.schemas.requests import RecentEvent
@@ -172,6 +184,7 @@ class ResolvedUtterance:
     ambiguous_number: str | None = None
     unrelated_message: bool = False
     confirmed_new_item: str | None = None
+    cancelled_multi_item: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,6 +194,7 @@ class _ComposeResult:
     ambiguous_number: str | None = None
     unrelated: bool = False
     confirmed_new_item: str | None = None
+    cancelled_multi_item: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,6 +230,8 @@ def resolve_utterance(text: str, continuation: Continuation | None = None) -> Re
         )
     else:
         composed = _ComposeResult(normalized)
+    if composed.cancelled_multi_item:
+        return ResolvedUtterance(composed.text, cancelled_multi_item=True)
     if composed.unrelated:
         return ResolvedUtterance(composed.text, unrelated_message=True)
     if composed.unresolved:
@@ -268,6 +284,12 @@ def _compose(
     if "intent" in missing_set:
         # Prior turn had no active transaction (chitchat, profit, or unknown).
         return _ComposeResult(answer)
+    multi_reply = parse_multi_item_reply(original, answer, question=question)
+    if multi_reply is not None:
+        if multi_reply.cancelled:
+            return _ComposeResult(answer, cancelled_multi_item=True)
+        if multi_reply.rewritten:
+            return _ComposeResult(multi_reply.rewritten)
     if _is_unrelated_conversational(answer):
         return _ComposeResult(answer, unrelated=True)
     if _is_new_request(answer):
@@ -341,6 +363,10 @@ def _compose_single(
         item_reply = _handle_item_clarification_answer(original, answer, question=question)
         if item_reply is not None:
             return item_reply
+    if "date" in names:
+        date_reply = _handle_date_clarification_answer(original, answer)
+        if date_reply is not None:
+            return date_reply
 
     cleaned_answer = _strip_polite_prefix(answer)
     scope = _SCOPE_ANSWER_RE.match(cleaned_answer)
@@ -856,6 +882,56 @@ def _replace_item_in_text(original: str, old_item: str, new_item: str) -> str:
     return original
 
 
+_DATE_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:(?:it(?:'s|\s+(?:is|was))|that(?:'s|\s+(?:is|was))|"
+    r"(?:the\s+)?date\s+(?:is|was|should\s+be|:)|"
+    r"on)\s+)+",
+    re.IGNORECASE,
+)
+
+
+def _strip_all_dates(text: str) -> str:
+    cleaned = strip_concrete_dates(text)
+    cleaned = FUTURE_RELATIVE_DATE_RE.sub(" ", cleaned)
+    cleaned = RELATIVE_DATE_RE.sub(" ", cleaned)
+    cleaned = _YESTERDAY_DATE_RE.sub(" ", cleaned)
+    cleaned = _OMITTED_DATE_RE.sub(" ", cleaned)
+    cleaned = re.sub(
+        r"\b(?:on|dated)\s+(?=(?:for|at|to|from)\b|[.!?]*$)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" \t\r\n.,!?")
+    return cleaned
+
+
+def _handle_date_clarification_answer(original: str, answer: str) -> _ComposeResult | None:
+    cleaned = _strip_polite_prefix(answer)
+    cleaned = _DATE_ANSWER_PREFIX_RE.sub("", cleaned).strip(" \t\r\n.,!?")
+    if not cleaned:
+        return None
+    if _OMITTED_DATE_RE.fullmatch(cleaned) is not None:
+        base = _strip_all_dates(original)
+        return _ComposeResult(f"{base}." if base else original)
+    if _YESTERDAY_DATE_RE.fullmatch(cleaned) is not None:
+        base = _strip_all_dates(original)
+        return _ComposeResult(f"{base} yesterday." if base else original)
+    scan = scan_concrete_dates(cleaned)
+    if scan.spans:
+        remainder = mask_spans(cleaned, scan.spans).strip(" \t\r\n.,!?")
+        if not remainder:
+            base = _strip_all_dates(original)
+            return _ComposeResult(f"{base} on {cleaned}." if base else original)
+    if (
+        FUTURE_RELATIVE_DATE_RE.fullmatch(cleaned) is not None
+        or RELATIVE_DATE_RE.fullmatch(cleaned) is not None
+    ):
+        base = _strip_all_dates(original)
+        return _ComposeResult(f"{base} {cleaned}." if base else original)
+    return None
+
+
 def _handle_item_clarification_answer(
     original: str,
     answer: str,
@@ -865,6 +941,32 @@ def _handle_item_clarification_answer(
     raw = answer.strip()
     if not raw:
         return None
+
+    ref = find_reference_phrase(original)
+    if (
+        ref is not None
+        and _NEW_ITEM_PREFIX_RE.match(raw) is None
+        and not (
+            _extract_unknown_item_from_question(question) is not None
+            and _CONFIRM_NEW_ITEM_RE.match(raw) is not None
+        )
+    ):
+        cleaned_ref = _strip_polite_prefix(raw)
+        if (
+            _SCOPE_ANSWER_RE.match(cleaned_ref) is None
+            and _BARE_NUMBER_RE.match(cleaned_ref) is None
+            and analyze(cleaned_ref).money is None
+        ):
+            candidate_ref = _clean_item_answer(cleaned_ref, allow_numbers=True)
+            if candidate_ref is not None:
+                rewritten = rewrite_reference_in_text(
+                    original,
+                    ref,
+                    candidate_ref,
+                    is_query=is_query(original),
+                )
+                return _ComposeResult(rewritten)
+
     orig_ev = analyze(original)
     question_item = _extract_unknown_item_from_question(question)
     original_item = orig_ev.item or question_item

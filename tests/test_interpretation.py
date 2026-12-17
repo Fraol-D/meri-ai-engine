@@ -428,7 +428,6 @@ def test_ambiguous_inventory_direction_is_not_trusted() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "I sold five shirts for 900 birr total tomorrow.",
         "I sold five shirts for 900 birr total last week.",
         "I sold five shirts for 900 birr total last month.",
         "I sold five shirts for 900 birr total last year.",
@@ -443,6 +442,15 @@ def test_relative_dates_are_not_dropped(text: str) -> None:
     assert "data" not in payload
     assert date.today().isoformat() not in str(payload)
     assert "YYYY-MM-DD" in payload["question"]
+
+
+def test_future_relative_date_clarifies_future_and_is_not_dropped() -> None:
+    payload = _data("I sold five shirts for 900 birr total tomorrow.")
+    assert payload["type"] == "clarification"
+    assert payload["missing_fields"] == ["date"]
+    assert "data" not in payload
+    assert "in the future" in payload["question"]
+    assert "tomorrow" in payload["question"].lower()
 
 
 def test_original_utterance_plus_scope_answer() -> None:
