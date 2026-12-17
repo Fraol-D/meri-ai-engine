@@ -35,6 +35,7 @@ from app.interpreter.units import (
     find_exact_item_match,
     is_unit_word,
     normalize_known_items_total,
+    resolve_amharic_item_alias,
     strip_unit_from_item,
     text_candidate_matches,
 )
@@ -336,6 +337,10 @@ def decide(
         )
         if truncated_prefix is not None:
             draft.item = None
+        else:
+            alias_match = resolve_amharic_item_alias(draft.item, item_candidates)
+            if alias_match is not None:
+                draft.item = alias_match
 
     ambiguous_matches: list[str] = []
     if (

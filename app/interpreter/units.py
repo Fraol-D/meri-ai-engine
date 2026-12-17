@@ -393,6 +393,134 @@ def find_exact_item_match(item: str, candidates: Iterable[str]) -> str | None:
     return None
 
 
+_ETHIOPIC_RE = re.compile(r"[\u1200-\u137F]")
+
+# Small, explicit Amharic -> English shop-item alias table (including common
+# plural and definite suffixed forms). Used only to link an Amharic item to an
+# unambiguously matching known/recent English inventory item; never fuzzy-matched.
+AMHARIC_ITEM_ALIASES: dict[str, tuple[str, ...]] = {
+    # shirt
+    "ሸሚዝ": ("shirt",),
+    "ሸሚዞች": ("shirt",),
+    "ሸሚዙ": ("shirt",),
+    "ሸሚዞቹ": ("shirt",),
+    # shoe
+    "ጫማ": ("shoe",),
+    "ጫማዎች": ("shoe",),
+    "ጫማው": ("shoe",),
+    "ጫማዎቹ": ("shoe",),
+    # trousers / pants
+    "ሱሪ": ("trousers", "pants"),
+    "ሱሪዎች": ("trousers", "pants"),
+    "ሱሪው": ("trousers", "pants"),
+    "ሱሪዎቹ": ("trousers", "pants"),
+    # bag
+    "ቦርሳ": ("bag",),
+    "ቦርሳዎች": ("bag",),
+    "ቦርሳው": ("bag",),
+    "ቦርሳዎቹ": ("bag",),
+    # soap
+    "ሳሙና": ("soap",),
+    "ሳሙናዎች": ("soap",),
+    "ሳሙናው": ("soap",),
+    "ሳሙናዎቹ": ("soap",),
+    # sugar
+    "ስኳር": ("sugar",),
+    "ስኳሮች": ("sugar",),
+    "ስኳሩ": ("sugar",),
+    # coffee
+    "ቡና": ("coffee",),
+    "ቡናዎች": ("coffee",),
+    "ቡናው": ("coffee",),
+    # oil
+    "ዘይት": ("oil",),
+    "ዘይቶች": ("oil",),
+    "ዘይቱ": ("oil",),
+    # bread
+    "ዳቦ": ("bread",),
+    "ዳቦዎች": ("bread",),
+    "ዳቦው": ("bread",),
+    "ዳቦዎቹ": ("bread",),
+    # notebook
+    "ደብተር": ("notebook",),
+    "ደብተሮች": ("notebook",),
+    "ደብተሩ": ("notebook",),
+    "ደብተሮቹ": ("notebook",),
+    # pen
+    "ብዕር": ("pen",),
+    "ብዕሮች": ("pen",),
+    "ብዕሩ": ("pen",),
+    "ብዕሮቹ": ("pen",),
+    "እስክሪብቶ": ("pen",),
+    "እስክሪብቶዎች": ("pen",),
+    "እስክሪብቶው": ("pen",),
+    "እስክሪብቶዎቹ": ("pen",),
+    "እስክርቢቶ": ("pen",),
+    "እስክርቢቶዎች": ("pen",),
+    "እስክርቢቶው": ("pen",),
+    "እስክርቢቶዎቹ": ("pen",),
+    # water
+    "ውሃ": ("water",),
+    "ውኃ": ("water",),
+    "ውሃዎች": ("water",),
+    "ውኃዎች": ("water",),
+    "ውሃው": ("water",),
+    "ውኃው": ("water",),
+    # common shop staples
+    "ካልሲ": ("sock",),
+    "ካልሲዎች": ("sock",),
+    "ካልሲው": ("sock",),
+    "ካልሲዎቹ": ("sock",),
+    "ጃኬት": ("jacket",),
+    "ጃኬቶች": ("jacket",),
+    "ጃኬቱ": ("jacket",),
+    "ጃኬቶቹ": ("jacket",),
+    "ወተት": ("milk",),
+    "ወተቱ": ("milk",),
+    "ሩዝ": ("rice",),
+    "ሩዙ": ("rice",),
+    "ጨው": ("salt",),
+    "ጨዉ": ("salt",),
+    "ሻይ": ("tea",),
+    "ሻዩ": ("tea",),
+    "እርሳስ": ("pencil",),
+    "እርሳሶች": ("pencil",),
+    "እርሳሱ": ("pencil",),
+    "እርሳሶቹ": ("pencil",),
+}
+
+
+def resolve_amharic_item_alias(item: str, candidates: Iterable[str]) -> str | None:
+    """Resolve an Amharic item via explicit alias when exactly one candidate matches.
+
+    Returns ``None`` when ``item`` is not an Amharic alias, when an exact
+    candidate already exists for ``item``, or when zero or more than one
+    distinct candidate matches the alias.
+    """
+    cleaned = re.sub(r"\s+", " ", item).strip()
+    if not cleaned or _ETHIOPIC_RE.search(cleaned) is None:
+        return None
+    aliases = AMHARIC_ITEM_ALIASES.get(cleaned)
+    if not aliases:
+        return None
+    cand_list = list(candidates)
+    if not cand_list:
+        return None
+    if find_exact_item_match(cleaned, cand_list) is not None:
+        return None
+    alias_keys = {key for alias in aliases if (key := canonical_item_key(alias))}
+    if not alias_keys:
+        return None
+    matched_by_key: dict[str, str] = {}
+    for candidate in cand_list:
+        key = canonical_item_key(candidate)
+        if key in alias_keys and key not in matched_by_key:
+            matched_by_key[key] = candidate
+    if len(matched_by_key) == 1:
+        return next(iter(matched_by_key.values()))
+    return None
+
+
 def find_close_item_matches(
     item: str,
     candidates: Iterable[str],
