@@ -155,7 +155,7 @@ def _singular_word(word: str) -> str:
     return word
 
 
-_WORD_RE = re.compile(r"[a-z0-9]+")
+_WORD_RE = re.compile(r"[a-z0-9\u1200-\u137f]+")
 _CANDIDATE_STOPWORDS = frozenset({"a", "an", "and", "for", "in", "of", "on", "or", "the", "to"})
 _FUZZY_IGNORE_WORDS = UNIT_WORDS | frozenset(
     {
@@ -212,6 +212,19 @@ _FUZZY_IGNORE_WORDS = UNIT_WORDS | frozenset(
         "were",
         "with",
         "yesterday",
+        "ሸጥኩ",
+        "ሸጥኩኝ",
+        "ሸጨ",
+        "ገዛሁ",
+        "ገዛን",
+        "ብር",
+        "እያንዳንዱ",
+        "በአንዱ",
+        "በጠቅላላ",
+        "ጠቅላላ",
+        "ዛሬ",
+        "ትናንት",
+        "ትላንት",
     }
 )
 

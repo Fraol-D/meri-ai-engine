@@ -404,7 +404,7 @@ def test_fix3_informational_replies_include_reply_kind_info(text: str) -> None:
         ("I sold 30 shoes", ["amount"]),
         ("I sold shoes for 3,200", ["quantity"]),
         ("sold 2 at 500 each", ["item"]),
-        ("I sold 5 shirts for 900 birr total yesterday.", ["date"]),
+        ("I sold 5 shirts for 900 birr total last week.", ["date"]),
         ("I sold 30 shoes for 3,200 ETB", ["amount_scope"]),
         ("I paid 70,000 birr and 80,000 birr for rent", ["amount"]),
         ("delivered 4 pairs of sandals for 2,000 birr total", ["intent"]),

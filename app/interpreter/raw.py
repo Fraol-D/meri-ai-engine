@@ -131,6 +131,9 @@ class Draft:
     vague_quantity: bool = False
     vague_amount: bool = False
     vague_item: bool = False
+    discount_type: str | None = None
+    discount_value: Decimal | None = None
+    discount_unclear: bool = False
 
 
 def draft_from_llm(raw: LLMRaw) -> Draft:

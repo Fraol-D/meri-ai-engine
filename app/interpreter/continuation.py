@@ -54,16 +54,17 @@ _SCOPE_ANSWER_RE = re.compile(
     r"(?:the\s+|a\s+)?unit\s+(?:price|cost)|"
     r"(?:the\s+)?total(?:\s+(?:amount|price|cost))?(?:\s+for\s+all(?:\s+\S+){0,3})?|"
     r"in\s+total|all\s+together|altogether|"
-    r"for\s+all(?:\s+\S+){0,3}|for\s+both(?:\s+\S+){0,3}|all\s+of\s+them"
+    r"for\s+all(?:\s+\S+){0,3}|for\s+both(?:\s+\S+){0,3}|all\s+of\s+them|"
+    r"እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ"
     r")\s*[.!?]*$",
     re.IGNORECASE,
 )
 _SCOPE_QUESTION_PARTS_RE = re.compile(
     r"^\s*Is\s+"
-    r"(?P<price>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp))?)"
+    r"(?P<price>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?"
+    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|ብር))?)"
     r"\s+the\s+total\s+for\s+all\s+"
-    r"(?P<qty>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z]+)\s+"
+    r"(?P<qty>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z\u1200-\u137F]+)\s+"
     r"(?P<item>.+?),\s+or\s+(?P=price)\s+per\s+",
     re.IGNORECASE,
 )
@@ -130,6 +131,10 @@ _TOTAL_CUES = {
     "for both",
     "for both of them",
     "all of them",
+    "በጠቅላላ",
+    "ጠቅላላ",
+    "በአጠቃላይ",
+    "አጠቃላይ",
 }
 _UNIT_CUES = {
     "each",
@@ -138,6 +143,9 @@ _UNIT_CUES = {
     "the unit price",
     "a unit price",
     "per unit",
+    "እያንዳንዱ",
+    "በአንዱ",
+    "ለአንዱ",
 }
 
 

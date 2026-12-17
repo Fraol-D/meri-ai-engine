@@ -313,7 +313,7 @@ def test_chitchat_returns_capabilities_clarification_never_query(text: str) -> N
 @pytest.mark.parametrize(
     "text",
     [
-        "I sold 5 shirts for 900 birr total yesterday.",
+        "I sold 5 shirts for 900 birr total two days ago.",
         "I sold 5 shirts for 900 birr total last Friday.",
     ],
 )

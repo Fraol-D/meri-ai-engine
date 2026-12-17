@@ -10,6 +10,7 @@ from app.interpreter.normalization import (
     MAX_AMOUNT,
     MAX_QUANTITY,
     ArithmeticSafetyError,
+    apply_discount,
     multiply_unit_price,
     normalize_currency,
     parse_iso_date,
@@ -235,6 +236,9 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         reason=_phrase(draft.reason, text),
         direction=_direction(draft.direction, text),
         query=text.strip() if draft.kind == "query" else None,
+        discount_type=evidence.discount_type,
+        discount_value=evidence.discount_value,
+        discount_unclear=evidence.discount_unclear,
     )
     if evidence.vague_item:
         grounded.item = None
@@ -244,8 +248,11 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         grounded.vague_quantity = True
     elif evidence.quantity is not None:
         grounded.quantity = evidence.quantity
-    if evidence.vague_amount:
-        grounded.vague_amount = True
+    if evidence.vague_amount or evidence.negative_amount:
+        grounded.vague_amount = evidence.vague_amount
+        grounded.amount = None
+        grounded.unit_price = None
+        grounded.amount_scope = "absent"
     elif evidence.amount_scope == "unit" and evidence.money is not None:
         grounded.unit_price = evidence.money
         grounded.amount_scope = "unit"
@@ -354,6 +361,7 @@ def decide(
                 draft.item = item_candidates[0]
 
     _apply_unit_total(draft)
+    _apply_discount(draft, evidence)
     missing = collect_missing(draft, evidence)
     if missing:
         options: list[str] | None = None
@@ -474,7 +482,7 @@ def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
             and "quantity" in missing
         ):
             missing.append("amount_scope")
-        if "amount_scope" not in missing and not _amount_is_known(draft, scope, missing):
+        if "amount_scope" not in missing and not _amount_is_known(draft, evidence, scope, missing):
             missing.append("amount")
 
     if event == "expense":
@@ -528,9 +536,21 @@ def build_question(
         and event == "purchase"
     ):
         return "What did you buy, how many, and for how much?"
-    if names == {"quantity", "amount"} and event == "sale":
+    if (
+        names == {"quantity", "amount"}
+        and event == "sale"
+        and not evidence.negative_quantity
+        and not evidence.negative_amount
+        and not (draft.discount_unclear or evidence.discount_unclear)
+    ):
         return f"How many {item} did you sell, and for how much?"
-    if names == {"quantity", "amount"} and event == "purchase":
+    if (
+        names == {"quantity", "amount"}
+        and event == "purchase"
+        and not evidence.negative_quantity
+        and not evidence.negative_amount
+        and not (draft.discount_unclear or evidence.discount_unclear)
+    ):
         return f"How many {item} did you buy, and for how much?"
     if names == {"description", "amount"}:
         return "What did you spend, and how much was it?"
@@ -558,7 +578,39 @@ def _apply_unit_total(draft: Draft) -> None:
         draft.amount = None
 
 
-def _amount_is_known(draft: Draft, scope: str, missing: list[str]) -> bool:
+def _apply_discount(draft: Draft, evidence: Evidence) -> None:
+    if draft.event_type not in {"sale", "purchase"}:
+        return
+    if draft.discount_unclear or evidence.discount_unclear:
+        draft.discount_unclear = True
+        return
+    discount_type = draft.discount_type or evidence.discount_type
+    discount_value = (
+        draft.discount_value if draft.discount_value is not None else evidence.discount_value
+    )
+    if discount_type is None or discount_value is None:
+        return
+    if draft.amount is None or draft.amount <= 0:
+        return
+    try:
+        if discount_type == "percent":
+            draft.amount = apply_discount(draft.amount, percent=discount_value)
+        elif discount_type == "fixed":
+            draft.amount = apply_discount(draft.amount, fixed=discount_value)
+    except ArithmeticSafetyError:
+        draft.amount = None
+        draft.discount_type = discount_type
+        draft.discount_unclear = True
+
+
+def _amount_is_known(
+    draft: Draft,
+    evidence: Evidence,
+    scope: str,
+    missing: list[str],
+) -> bool:
+    if evidence.negative_amount or draft.discount_unclear or evidence.discount_unclear:
+        return False
     unit_known = draft.unit_price is not None and draft.unit_price > 0
     if scope == "unit" and "quantity" in missing and unit_known:
         return True
@@ -646,6 +698,10 @@ def _one_question(
     if name == "description":
         return "What was the expense for?"
     if name == "quantity":
+        if evidence.negative_quantity:
+            if event == "purchase":
+                return f"Please provide a valid positive quantity of {item} bought."
+            return f"Please provide a valid positive quantity of {item} sold."
         if event == "purchase":
             return f"How many {item} did you buy?"
         if event == "inventory_adjustment":
@@ -653,6 +709,21 @@ def _one_question(
             return f"How many {item} were {reason}?"
         return f"How many {item} did you sell?"
     if name == "amount":
+        if evidence.negative_amount:
+            if event == "purchase":
+                return "Please provide a valid positive price for the purchase."
+            if event == "expense":
+                return "Please provide a valid positive amount for the expense."
+            if event == "customer_debt":
+                return "Please provide a valid positive amount for the debt."
+            return "Please provide a valid positive price for the sale."
+        if draft.discount_unclear or evidence.discount_unclear:
+            if draft.discount_type is not None:
+                return (
+                    "The discount is greater than or equal to the total price. "
+                    "What was the final amount?"
+                )
+            return "How much was the discount, or what was the final amount?"
         if event == "purchase":
             return "How much was the purchase?"
         if event == "expense":
@@ -829,5 +900,8 @@ def _explicit_money_amount(draft: Draft, evidence: Evidence) -> Decimal | None:
 
 def _currency_in_text(code: str, text: str) -> bool:
     if code == "ETB":
-        return re.search(r"\b(birr|br|etb|ethiopian\s+birr)\b", text, re.IGNORECASE) is not None
+        return (
+            re.search(r"\b(birr|br|etb|ethiopian\s+birr)\b", text, re.IGNORECASE) is not None
+            or "ብር" in text
+        )
     return code.lower() in text.lower()
