@@ -138,9 +138,14 @@ def _addis_timezone() -> tzinfo:
         return timezone(timedelta(hours=3), name="EAT")
 
 
+def addis_now() -> datetime:
+    """Return the current timezone-aware datetime in Africa/Addis_Ababa."""
+    return datetime.now(_addis_timezone())
+
+
 def addis_today() -> date:
     """Return today's calendar date in Africa/Addis_Ababa."""
-    return datetime.now(_addis_timezone()).date()
+    return addis_now().date()
 
 
 def addis_yesterday_iso() -> str:

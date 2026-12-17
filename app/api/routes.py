@@ -197,12 +197,14 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
     recent_items = tuple(context.recent_items)
     known_items_total = context.known_items_total
     recent_event = context.recent_event
+    recent_events = tuple(context.recent_events)
     if (
         not original_text
         and not known_items
         and not recent_items
         and known_items_total is None
         and recent_event is None
+        and not recent_events
     ):
         return None
     previous = context.previous_result
@@ -220,4 +222,5 @@ def _continuation(body: InterpretRequest) -> Continuation | None:
         recent_items=recent_items,
         known_items_total=known_items_total,
         recent_event=recent_event,
+        recent_events=recent_events,
     )

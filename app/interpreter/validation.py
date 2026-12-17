@@ -74,10 +74,20 @@ _ORDER = [
     "currency",
     "date",
 ]
-_EVENTS = {"sale", "expense", "purchase", "inventory_adjustment", "customer_debt", "debt_payment"}
+_EVENTS = {
+    "sale",
+    "sale_return",
+    "expense",
+    "purchase",
+    "inventory_adjustment",
+    "customer_debt",
+    "debt_payment",
+}
 _PHRASE_LIMIT = 80
+_ETHIOPIC_RE = re.compile(r"[\u1200-\u137F]")
 _EVENT_SINGULAR_EN = {
     "sale": "sale",
+    "sale_return": "return",
     "purchase": "purchase",
     "expense": "expense",
     "inventory_adjustment": "inventory change",
@@ -86,6 +96,7 @@ _EVENT_SINGULAR_EN = {
 }
 _EVENT_PLURAL_EN = {
     "sale": "sales",
+    "sale_return": "returns",
     "purchase": "purchases",
     "expense": "expenses",
     "inventory_adjustment": "inventory changes",
@@ -94,6 +105,7 @@ _EVENT_PLURAL_EN = {
 }
 _EVENT_SINGULAR_AM = {
     "sale": "ሽያጭ",
+    "sale_return": "ተመላሽ",
     "purchase": "ግዢ",
     "expense": "ወጪ",
     "inventory_adjustment": "የክምችት ለውጥ",
@@ -102,6 +114,7 @@ _EVENT_SINGULAR_AM = {
 }
 _EVENT_PLURAL_AM = {
     "sale": "ሽያጮችን",
+    "sale_return": "ተመላሾችን",
     "purchase": "ግዢዎችን",
     "expense": "ወጪዎችን",
     "inventory_adjustment": "የክምችት ለውጦችን",
@@ -385,6 +398,7 @@ def finalize(
     known_items_total: int | None = None,
     confirmed_new_item: str | None = None,
     recent_event: RecentEvent | None = None,
+    recent_events: Sequence[RecentEvent] = (),
     language: str = "en",
 ) -> InterpretationResult:
     """Apply source-text evidence, then accept an event or ask for what is missing."""
@@ -432,6 +446,7 @@ def finalize(
         recent_items=recent_items,
         known_items_total=known_items_total,
         confirmed_new_item=confirmed_new_item,
+        recent_events=recent_events,
         language=language,
     )
 
@@ -445,6 +460,7 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         item=_sanitize_model_item(draft.item, text),
         description=_phrase(draft.description, text),
         customer=_phrase(draft.customer, text),
+        unit=_phrase(draft.unit, text),
         supplier=_phrase(draft.supplier, text),
         category=_phrase(draft.category, text),
         reason=_phrase(draft.reason, text),
@@ -531,6 +547,66 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
     return grounded
 
 
+def _resolve_return_from_recent_sales(
+    draft: Draft,
+    recent_events: Sequence[RecentEvent],
+    item_candidates: Sequence[str] = (),
+) -> None:
+    """Resolve 'refund the shirt sale' / 'undo last sale' against context.recent_events."""
+    sales = [
+        ev
+        for ev in recent_events
+        if ev.event_type == "sale"
+        and ev.item
+        and ev.quantity is not None
+        and ev.quantity > 0
+        and ev.amount is not None
+        and ev.amount > 0
+    ]
+    if not sales:
+        return
+    if draft.customer:
+        cust_matches = [
+            ev
+            for ev in sales
+            if ev.customer and ev.customer.strip().lower() == draft.customer.strip().lower()
+        ]
+        if cust_matches:
+            sales = cust_matches
+    matched: RecentEvent | None = None
+    if draft.item:
+        target_item = resolve_amharic_item_alias(draft.item, item_candidates) or draft.item
+        target_key = canonical_item_key(target_item)
+        for ev in sales:
+            if ev.item and canonical_item_key(ev.item) == target_key:
+                matched = ev
+                break
+        if matched is None:
+            target_words = {w for w in target_key.split(" ") if w}
+            for ev in sales:
+                if ev.item:
+                    ev_words = set(canonical_item_key(ev.item).split(" "))
+                    if target_words and target_words <= ev_words:
+                        matched = ev
+                        break
+    else:
+        matched = sales[0]
+    if matched is None:
+        return
+    draft.item = matched.item
+    if draft.quantity is None and matched.quantity is not None:
+        draft.quantity = Decimal(str(matched.quantity))
+    if draft.amount is None and draft.unit_price is None and matched.amount is not None:
+        draft.amount = Decimal(str(matched.amount))
+        draft.amount_scope = "total"
+    if not draft.currency and matched.currency:
+        draft.currency = matched.currency
+    if not draft.customer and matched.customer:
+        draft.customer = matched.customer
+    if not draft.unit and matched.unit:
+        draft.unit = matched.unit
+
+
 def decide(
     draft: Draft,
     evidence: Evidence,
@@ -539,6 +615,7 @@ def decide(
     recent_items: Sequence[str] = (),
     known_items_total: int | None = None,
     confirmed_new_item: str | None = None,
+    recent_events: Sequence[RecentEvent] = (),
     language: str = "en",
 ) -> InterpretationResult:
     _sanitize_draft_numbers(draft)
@@ -583,6 +660,13 @@ def decide(
     clean_recent = build_item_candidates(recent_items, ())
     item_candidates = build_item_candidates(recent_items, known_items)
     has_inventory_knowledge = normalized_total is not None or bool(item_candidates)
+
+    if draft.event_type == "sale_return" and evidence.return_ref_sale:
+        _resolve_return_from_recent_sales(draft, recent_events, item_candidates=item_candidates)
+    elif draft.event_type == "sale_return" and draft.item and not draft.vague_item:
+        alias_match = resolve_amharic_item_alias(draft.item, item_candidates)
+        if alias_match is not None:
+            draft.item = alias_match
 
     if (
         draft.event_type in {"sale", "purchase", "inventory_adjustment"}
@@ -675,7 +759,13 @@ def decide(
             options = item_options
         return ClarificationResult(
             type="clarification",
-            question=build_question(missing, draft, evidence, item_options=item_options),
+            question=build_question(
+                missing,
+                draft,
+                evidence,
+                item_options=item_options,
+                language=language,
+            ),
             missing_fields=missing,
             options=options,
         )
@@ -761,17 +851,37 @@ def _unknown_item_clarification(
     )
 
 
+def _is_zero_quantity(draft: Draft, evidence: Evidence) -> bool:
+    return evidence.zero_quantity or (draft.quantity is not None and draft.quantity == 0)
+
+
 def collect_missing(draft: Draft, evidence: Evidence) -> list[str]:
     event = draft.event_type
     missing: list[str] = []
-    if event in {"sale", "purchase", "inventory_adjustment"} and not draft.item:
+    if event in {"sale", "purchase", "sale_return", "inventory_adjustment"} and not draft.item:
         missing.append("item")
     if event == "inventory_adjustment" and (draft.quantity is None or draft.quantity == 0):
         missing.append("quantity")
-    if event in {"sale", "purchase"} and (draft.quantity is None or draft.quantity <= 0):
+    if event in {"sale", "purchase", "sale_return"} and (
+        draft.quantity is None or draft.quantity <= 0
+    ):
         missing.append("quantity")
 
-    if event in {"sale", "purchase"}:
+    zero_qty = (
+        event in {"sale", "purchase", "sale_return", "inventory_adjustment"}
+        and _is_zero_quantity(draft, evidence)
+    )
+    if (
+        zero_qty
+        and "item" not in missing
+        and not evidence.negative_amount
+        and not evidence.relative_date
+        and not evidence.date_invalid
+        and not evidence.currency_unrecognized
+    ):
+        return ["quantity"]
+
+    if event in {"sale", "purchase", "sale_return"}:
         scope = draft.amount_scope or evidence.amount_scope
         explicit = scope in {"total", "unit"}
         if scope == "ambiguous" and "quantity" not in missing and draft.item:
@@ -832,17 +942,26 @@ def build_question(
     evidence: Evidence,
     *,
     item_options: Sequence[str] | None = None,
+    language: str = "en",
 ) -> str:
     event = draft.event_type or evidence.speech
     item = draft.item or "items"
     names = set(missing)
 
     if "amount_scope" in names and "quantity" not in names and "item" not in names:
-        question = _scope_question(evidence, item)
+        question = _scope_question(evidence, item, event=event)
         extras = [name for name in missing if name != "amount_scope"]
         if not extras:
             return question
-        return f"{question} {_join_parts(extras, draft, evidence, item, item_options=item_options)}"
+        tail = _join_parts(
+            extras,
+            draft,
+            evidence,
+            item,
+            item_options=item_options,
+            language=language,
+        )
+        return f"{question} {tail}"
 
     has_multi_item_options = bool(item_options and len(item_options) > 1)
     if names == {"item", "quantity", "amount"} and not has_multi_item_options and event == "sale":
@@ -854,9 +973,16 @@ def build_question(
     ):
         return "What did you buy, how many, and for how much?"
     if (
+        names == {"item", "quantity", "amount"}
+        and not has_multi_item_options
+        and event == "sale_return"
+    ):
+        return "Which item was returned, how many, and how much did you refund?"
+    if (
         names == {"quantity", "amount"}
         and event == "sale"
         and not evidence.negative_quantity
+        and not _is_zero_quantity(draft, evidence)
         and not evidence.negative_amount
         and not (draft.discount_unclear or evidence.discount_unclear)
     ):
@@ -865,27 +991,51 @@ def build_question(
         names == {"quantity", "amount"}
         and event == "purchase"
         and not evidence.negative_quantity
+        and not _is_zero_quantity(draft, evidence)
         and not evidence.negative_amount
         and not (draft.discount_unclear or evidence.discount_unclear)
     ):
         return f"How many {item} did you buy, and for how much?"
+    if (
+        names == {"quantity", "amount"}
+        and event == "sale_return"
+        and not evidence.negative_quantity
+        and not _is_zero_quantity(draft, evidence)
+        and not evidence.negative_amount
+    ):
+        return f"How many {_plural_item(item)} were returned, and how much did you refund?"
     if names == {"description", "amount"}:
         return "What did you spend, and how much was it?"
     if names == {"quantity", "amount_scope"}:
         price = _money_phrase(evidence)
+        if event == "sale_return":
+            return (
+                f"How many {item} were returned? "
+                f"Say whether {price} is the total refund or the refund per {_singular(item)}."
+            )
         verb = "buy" if event == "purchase" else "sell"
         return (
             f"How many {item} did you {verb}? "
             f"Say whether {price} is the total or the price per {_singular(item)}."
         )
     if len(missing) == 1:
-        return _one_question(missing[0], draft, evidence, item, item_options=item_options)
-    return _join_parts(missing, draft, evidence, item, item_options=item_options)
+        return _one_question(
+            missing[0],
+            draft,
+            evidence,
+            item,
+            item_options=item_options,
+            language=language,
+        )
+    return _join_parts(missing, draft, evidence, item, item_options=item_options, language=language)
 
 
 def _apply_unit_total(draft: Draft) -> None:
     scope = draft.amount_scope
-    if draft.event_type not in {"sale", "purchase", "customer_debt"} or scope != "unit":
+    if (
+        draft.event_type not in {"sale", "purchase", "sale_return", "customer_debt"}
+        or scope != "unit"
+    ):
         return
     if draft.quantity is None or draft.quantity <= 0 or draft.unit_price is None:
         return
@@ -930,6 +1080,13 @@ def _amount_is_known(
         return False
     unit_known = draft.unit_price is not None and draft.unit_price > 0
     if scope == "unit" and "quantity" in missing and unit_known:
+        return True
+    if (
+        scope == "ambiguous"
+        and "quantity" in missing
+        and evidence.money is not None
+        and evidence.money > 0
+    ):
         return True
     return draft.amount is not None and draft.amount > 0
 
@@ -1008,10 +1165,10 @@ def _reconcile_sale_payment(
 def _public_data(draft: Draft) -> dict[str, object]:
     event = draft.event_type
     data: dict[str, object] = {}
-    if event in {"sale", "purchase", "inventory_adjustment"}:
+    if event in {"sale", "purchase", "sale_return", "inventory_adjustment"}:
         data["item"] = draft.item
         data["quantity"] = to_json_number(draft.quantity) if draft.quantity is not None else None
-    if event in {"sale", "purchase", "expense", "customer_debt", "debt_payment"}:
+    if event in {"sale", "purchase", "sale_return", "expense", "customer_debt", "debt_payment"}:
         data["amount"] = to_json_number(draft.amount) if draft.amount is not None else None
     if event == "expense":
         data["description"] = draft.description
@@ -1035,20 +1192,30 @@ def _public_data(draft: Draft) -> dict[str, object]:
             and draft.paid_amount < draft.amount
         ):
             data["paid_amount"] = to_json_number(draft.paid_amount)
+    if event == "sale_return":
+        if draft.customer:
+            data["customer"] = draft.customer
+        if draft.unit:
+            data["unit"] = draft.unit
     if event == "purchase" and draft.supplier:
         data["supplier"] = draft.supplier
-    if event in {"sale", "purchase", "expense", "customer_debt", "debt_payment"}:
+    if event in {"sale", "purchase", "sale_return", "expense", "customer_debt", "debt_payment"}:
         data["currency"] = draft.currency or "ETB"
     if draft.date:
         data["date"] = draft.date
     return {key: value for key, value in data.items() if value is not None}
 
 
-def _scope_question(evidence: Evidence, item: str) -> str:
+def _scope_question(evidence: Evidence, item: str, *, event: str | None = None) -> str:
     money = _money_phrase(evidence)
     quantity = evidence.quantity_surface or (
         to_json_number(evidence.quantity) if evidence.quantity is not None else "them"
     )
+    if event == "sale_return":
+        return (
+            f"Is {money} the total refund for all {quantity} {item}, "
+            f"or {money} per {_singular(item)}?"
+        )
     return (
         f"Is {money} the total for all {quantity} {item}, "
         f"or {money} per {_singular(item)}?"
@@ -1075,6 +1242,34 @@ def _format_choice_list(options: Sequence[str]) -> str:
     return ", ".join(items[:-1]) + f", or {items[-1]}"
 
 
+def _zero_quantity_question(
+    event: str | None,
+    draft: Draft,
+    evidence: Evidence,
+    item: str,
+    *,
+    language: str = "en",
+) -> str:
+    amharic = is_amharic_language(language) or (_ETHIOPIC_RE.search(evidence.original) is not None)
+    if amharic:
+        if event == "purchase":
+            return f"ብዛቱ ከዜሮ በላይ መሆን አለበት። ስንት {item} ገዙ?"
+        if event == "sale_return":
+            return f"ብዛቱ ከዜሮ በላይ መሆን አለበት። ስንት {item} ተመለሱ?"
+        if event == "inventory_adjustment":
+            return f"ብዛቱ ከዜሮ በላይ መሆን አለበት። ስንት {item} ነው የተለወጠው?"
+        return f"ብዛቱ ከዜሮ በላይ መሆን አለበት። ስንት {item} ሸጡ?"
+    if event == "purchase":
+        return f"Quantity must be greater than zero. How many {item} did you buy?"
+    if event == "sale_return":
+        return f"Quantity must be greater than zero. How many {item} were returned?"
+    if event == "inventory_adjustment":
+        if draft.reason and draft.reason != "adjustment":
+            return f"Quantity must be greater than zero. How many {item} were {draft.reason}?"
+        return f"Quantity must be greater than zero. How many {item} changed?"
+    return f"Quantity must be greater than zero. How many {item} did you sell?"
+
+
 def _one_question(
     name: str,
     draft: Draft,
@@ -1082,11 +1277,14 @@ def _one_question(
     item: str,
     *,
     item_options: Sequence[str] | None = None,
+    language: str = "en",
 ) -> str:
     event = draft.event_type or evidence.speech
     if name == "item":
         if event == "purchase":
             stem = "Which item did you buy"
+        elif event == "sale_return":
+            stem = "Which item was returned"
         elif event == "inventory_adjustment":
             stem = "Which item changed"
         else:
@@ -1097,12 +1295,18 @@ def _one_question(
     if name == "description":
         return "What was the expense for?"
     if name == "quantity":
+        if _is_zero_quantity(draft, evidence):
+            return _zero_quantity_question(event, draft, evidence, item, language=language)
         if evidence.negative_quantity:
             if event == "purchase":
                 return f"Please provide a valid positive quantity of {item} bought."
+            if event == "sale_return":
+                return f"Please provide a valid positive quantity of {item} returned."
             return f"Please provide a valid positive quantity of {item} sold."
         if event == "purchase":
             return f"How many {item} did you buy?"
+        if event == "sale_return":
+            return f"How many {item} were returned?"
         if event == "inventory_adjustment":
             reason = draft.reason or "changed"
             return f"How many {item} were {reason}?"
@@ -1111,6 +1315,8 @@ def _one_question(
         if evidence.negative_amount:
             if event == "purchase":
                 return "Please provide a valid positive price for the purchase."
+            if event == "sale_return":
+                return "Please provide a valid positive refund amount."
             if event == "expense":
                 return "Please provide a valid positive amount for the expense."
             if event == "customer_debt":
@@ -1127,6 +1333,13 @@ def _one_question(
             return "How much was the discount, or what was the final amount?"
         if event == "purchase":
             return "How much was the purchase?"
+        if event == "sale_return":
+            if draft.quantity is not None and draft.quantity > 0 and draft.item:
+                qty_s = to_json_number(draft.quantity)
+                return f"How much did you refund for the {qty_s} {draft.item}?"
+            if draft.item:
+                return f"How much did you refund for the {draft.item}?"
+            return "How much did you refund?"
         if event == "expense":
             return "How much was the expense?"
         if event == "customer_debt":
@@ -1160,7 +1373,7 @@ def _one_question(
     if name == "date":
         return "What date should I use? Please give a specific date as YYYY-MM-DD."
     if name == "amount_scope":
-        return _scope_question(evidence, item)
+        return _scope_question(evidence, item, event=event)
     return "Please state the missing detail."
 
 
@@ -1171,9 +1384,17 @@ def _join_parts(
     item: str,
     *,
     item_options: Sequence[str] | None = None,
+    language: str = "en",
 ) -> str:
     parts = [
-        _one_question(name, draft, evidence, item, item_options=item_options)
+        _one_question(
+            name,
+            draft,
+            evidence,
+            item,
+            item_options=item_options,
+            language=language,
+        )
         for name in names
     ]
     return " ".join(parts)
@@ -1197,6 +1418,14 @@ def _singular(noun: str) -> str:
     if len(noun) > 2 and noun.endswith("s") and not noun.endswith("ss"):
         return noun[:-1]
     return noun
+
+
+def _plural_item(noun: str) -> str:
+    if not noun or _ETHIOPIC_RE.search(noun) is not None:
+        return noun
+    if noun.endswith("s"):
+        return noun
+    return f"{noun}s"
 
 
 def _phrase(value: str | None, text: str) -> str | None:
@@ -1301,6 +1530,9 @@ def _enforce_inventory_direction(draft: Draft, evidence: Evidence) -> None:
             draft.quantity = abs(draft.quantity)
         if reason is not None:
             draft.reason = reason
+        return
+    if evidence.zero_quantity or draft.reason == "adjustment":
+        draft.reason = draft.reason or "adjustment"
         return
     draft.quantity = None
     draft.reason = None

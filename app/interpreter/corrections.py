@@ -133,8 +133,10 @@ _AND_PRICE = re.compile(
 )
 _TRADE_VERB = re.compile(
     r"\b(?:sold|sell|selling|sale|bought|buy|buying|purchased|purchase|"
+    r"returned|return|returning|refund(?:ed|ing)?|brought\s+back|"
     r"spent|spend|spending|paid|pay|took)\b"
-    r"|(?<![\u1200-\u137F])(?:ሸጥኩኝ|ሸጥኩ|ሸጨ|ሸጬ|ሸጥን|ገዛሁኝ|ገዛሁ|ገዛን)(?![\u1200-\u137F])",
+    r"|(?<![\u1200-\u137F])(?:ሸጥኩኝ|ሸጥኩ|ሸጨ|ሸጬ|ሸጥን|ገዛሁኝ|ገዛሁ|ገዛን|"
+    r"ተመለሰ|ተመለሰች|ተመለሱ|ተመላሽ|መለስኩ)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 # A comma, semicolon, or newline can introduce a correction without a period.
@@ -338,7 +340,7 @@ def replacement_clarification(
 ) -> ClarificationResult:
     """Ask for a replacement. Do not return the rejected transaction."""
     evidence = analyze(text) if text.strip() else Evidence(original=text)
-    if ambiguous_number and evidence.speech in {"sale", "purchase"}:
+    if ambiguous_number and evidence.speech in {"sale", "purchase", "sale_return"}:
         return ClarificationResult(
             type="clarification",
             question=(
@@ -347,7 +349,7 @@ def replacement_clarification(
             ),
             missing_fields=["quantity", "amount"],
         )
-    if evidence.speech in {"sale", "purchase"}:
+    if evidence.speech in {"sale", "purchase", "sale_return"}:
         return ClarificationResult(
             type="clarification",
             question="What is the correct item, quantity, and price?",
@@ -421,14 +423,14 @@ def _apply_clauses(base: str, clauses: list[str]) -> tuple[str | None, str | Non
     money_only_base = base_evidence is not None and (
         base_evidence.speech in {"expense", "customer_debt"}
         or (
-            base_evidence.speech in {"sale", "purchase"}
+            base_evidence.speech in {"sale", "purchase", "sale_return"}
             and base_evidence.quantity is None
             and base_evidence.money is not None
         )
     )
     trade_with_quantity_base = (
         base_evidence is not None
-        and base_evidence.speech in {"sale", "purchase"}
+        and base_evidence.speech in {"sale", "purchase", "sale_return"}
         and base_evidence.quantity is not None
     )
     for clause in clauses:
@@ -613,7 +615,7 @@ def _parse_restatement(piece: str) -> _Change | None:
     if _TRADE_VERB.search(normalized) is None:
         return None
     evidence = analyze(normalized)
-    if evidence.speech not in {"sale", "purchase", "expense"}:
+    if evidence.speech not in {"sale", "purchase", "sale_return", "expense"}:
         return None
     change = _Change()
     if evidence.quantity is not None and evidence.quantity > 0:
@@ -833,6 +835,8 @@ def _role_span(text: str, role: str) -> tuple[int, int] | None:
             return match.span()
         if role == "quantity" and not money and re.match(r"\s+[A-Za-z\u1200-\u137F]", after):
             return match.span()
+    if role == "money":
+        return analyze(text).bare_money_span
     return None
 
 

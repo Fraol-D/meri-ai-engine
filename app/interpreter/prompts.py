@@ -32,9 +32,14 @@ SYSTEM_PROMPT = "\n".join(
         "  and partial-payment sales ('paid 600 and owes 400') are event_type sale with",
         "  paid_amount (0 <= paid_amount <= amount). For full credit, paid_amount is 0.",
         "  If unpaid > 0, customer is required.",
-        "- Customer repayments ('paid me', 'paid back', 'settled', 'repaid', 'ከፈለኝ'/'መለሰ')",
-        "  are event_type debt_payment with customer and amount. Never classify a repayment",
-        "  as a sale and never ask for item quantity.",
+        "- Customer repayments ('paid me', 'paid back', 'settled', 'repaid', 'ከፈለኝ')",
+        "  with money only (no returned items) are event_type debt_payment with customer",
+        "  and amount. Never classify a repayment as a sale and never ask for item quantity.",
+        "- Customer returns and refunds ('customer returned', 'brought back', 'refund',",
+        "  'refunded', 'undo last sale', 'cancel the sale', 'ተመለሰ', 'ተመላሽ', 'ገንዘብ መለስኩ')",
+        "  are event_type sale_return with item, quantity, and amount (and optional",
+        "  currency, customer, unit, date). Never classify a return/refund as a sale,",
+        "  expense, or debt_payment.",
         "- birr, Ethiopian birr, and ETB normalize to currency ETB. Never output BIRR.",
         "- If no currency is stated, currency is null. Keep a different stated currency.",
         '- "X owes me" (with no sale/items) means customer_debt with owed_to_business.',
@@ -54,8 +59,8 @@ SYSTEM_PROMPT = "\n".join(
         "- A business question (including inventory cost, stock worth, or inventory value)",
         "  uses kind query and copies the user's words into query.",
         "- A statement that something happened is not a query.",
-        "- event_type is sale, expense, purchase, inventory_adjustment, customer_debt,",
-        "  or debt_payment.",
+        "- event_type is sale, sale_return, expense, purchase, inventory_adjustment,",
+        "  customer_debt, or debt_payment.",
     ]
 )
 

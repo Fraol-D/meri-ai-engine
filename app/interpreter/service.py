@@ -50,6 +50,7 @@ class InterpreterService:
         recent_items: Sequence[str] | None = None,
         known_items_total: int | None = None,
         recent_event: RecentEvent | None = None,
+        recent_events: Sequence[RecentEvent] | None = None,
     ) -> InterpretationResult:
         return interpret_text(
             text,
@@ -60,6 +61,7 @@ class InterpreterService:
             recent_items=recent_items,
             known_items_total=known_items_total,
             recent_event=recent_event,
+            recent_events=recent_events,
         )
 
 
@@ -73,6 +75,7 @@ def interpret_text(
     recent_items: Sequence[str] | None = None,
     known_items_total: int | None = None,
     recent_event: RecentEvent | None = None,
+    recent_events: Sequence[RecentEvent] | None = None,
 ) -> InterpretationResult:
     effective_known = (
         known_items
@@ -94,6 +97,16 @@ def interpret_text(
         if recent_event is not None
         else (continuation.recent_event if continuation is not None else None)
     )
+    raw_recent_events = (
+        tuple(recent_events)
+        if recent_events is not None
+        else (continuation.recent_events if continuation is not None else ())
+    )
+    effective_recent_events = raw_recent_events
+    if effective_recent_event is not None and all(
+        ev.id != effective_recent_event.id for ev in raw_recent_events
+    ):
+        effective_recent_events = (effective_recent_event, *raw_recent_events)
 
     raw_trimmed = text.replace("\r\n", "\n").strip()
     if not raw_trimmed:
@@ -159,5 +172,6 @@ def interpret_text(
         known_items_total=effective_known_total,
         confirmed_new_item=resolved.confirmed_new_item,
         recent_event=effective_recent_event,
+        recent_events=effective_recent_events,
         language=language,
     )
