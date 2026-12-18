@@ -35,6 +35,7 @@ from app.interpreter.references import (
 )
 from app.interpreter.rules import (
     VAGUE_ITEMS,
+    BulkDeleteScope,
     Evidence,
     analyze,
     draft_from_evidence,
@@ -356,6 +357,49 @@ def unsupported_profit_clarification() -> ClarificationResult:
     )
 
 
+_BULK_DELETE_SCOPE_LABELS: dict[BulkDeleteScope, str] = {
+    "sale": "sales",
+    "expense": "expenses",
+    "purchase": "purchases",
+    "customer_debt": "customer debts",
+    "inventory_adjustment": "inventory adjustments",
+}
+
+
+def bulk_delete_confirmation_clarification(
+    scope: BulkDeleteScope = "all",
+) -> ClarificationResult:
+    if scope == "all":
+        question = (
+            "Are you sure you want to delete ALL of your active records? "
+            "Reply 'Yes, delete all' to confirm or 'Cancel' to abort."
+        )
+        options = ["Yes, delete all", "Cancel"]
+    else:
+        label = _BULK_DELETE_SCOPE_LABELS[scope]
+        confirm_option = f"Yes, delete all {label}"
+        question = (
+            f"Are you sure you want to delete ALL of your active {label} records? "
+            f"Reply '{confirm_option}' to confirm or 'Cancel' to abort."
+        )
+        options = [confirm_option, "Cancel"]
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["bulk_delete_confirmation"],
+        options=options,
+    )
+
+
+def bulk_delete_cancelled_clarification() -> ClarificationResult:
+    return ClarificationResult(
+        type="clarification",
+        question="Bulk delete cancelled. Your records were not changed.",
+        missing_fields=["intent"],
+        reply_kind="info",
+    )
+
+
 QUERY_PERIOD_OPTIONS: list[str] = ["Today", "This week", "This month", "All time"]
 
 _QUERY_HAS_PERIOD_RE = re.compile(
@@ -540,6 +584,8 @@ def finalize(
         return compound_request_clarification()
     if evidence.speech == "unsupported_profit":
         return unsupported_profit_clarification()
+    if evidence.speech == "bulk_delete":
+        return bulk_delete_confirmation_clarification(evidence.bulk_delete_scope or "all")
     if evidence.speech == "query" or (draft.kind == "query" and evidence.speech == "query"):
         return _finalize_query(
             text,

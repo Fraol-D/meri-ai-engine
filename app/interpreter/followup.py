@@ -30,6 +30,7 @@ from app.interpreter.rules import (
     UNIT_CUE_RE,
     VAGUE_ITEMS,
     analyze,
+    detect_bulk_delete_scope,
     is_chitchat,
     is_compound_request,
     is_profit_query,
@@ -715,6 +716,7 @@ def try_followup_correction(
         or is_chitchat(raw)
         or is_profit_query(raw)
         or is_compound_request(raw)
+        or detect_bulk_delete_scope(raw) is not None
     ):
         return None
     if _FULL_NEW_EVENT_START_RE.match(raw) is not None:

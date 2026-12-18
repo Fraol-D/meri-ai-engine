@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 from app.interpreter.corrections import (
     normalize_inline_corrections,
@@ -39,6 +40,7 @@ from app.interpreter.rules import (
     _INVENTORY_VALUE_QUERY_RE,
     _OMITTED_DATE_RE,
     _YESTERDAY_DATE_RE,
+    CURRENCY_RE,
     FUTURE_RELATIVE_DATE_RE,
     NUMBER_EXPR,
     NUMBER_RE,
@@ -46,9 +48,12 @@ from app.interpreter.rules import (
     TOTAL_RE,
     UNIT_CUE_RE,
     VAGUE_ITEMS,
+    BulkDeleteScope,
+    Evidence,
     _is_money,
     _parse_number,
     analyze,
+    detect_bulk_delete_scope,
     is_query,
 )
 from app.interpreter.units import (
@@ -231,6 +236,58 @@ _UNIT_CUES = {
 }
 
 
+_BULK_DELETE_CANCEL_REPLIES = frozenset(
+    {
+        "cancel",
+        "no",
+        "nope",
+        "never mind",
+        "nevermind",
+        "stop",
+        "abort",
+        "don't",
+        "dont",
+        "do not",
+        "keep them",
+        "keep my records",
+        "አይ",
+        "ተወው",
+        "አታጥፋ",
+        "ይቅር",
+    }
+)
+_BULK_DELETE_CONFIRM_REPLIES = frozenset(
+    {
+        "yes delete all",
+        "yes delete all sales",
+        "yes delete all expenses",
+        "yes delete all purchases",
+        "yes delete all debts",
+        "yes delete all customer debts",
+        "yes delete all inventory adjustments",
+        "yes delete all stock adjustments",
+        "confirm",
+        "confirm delete",
+        "confirm delete all",
+        "yes",
+        "yes please",
+        "delete all",
+        "አዎ",
+        "አዎ ሁሉንም አጥፋ",
+        "አዎ ሁሉንም ሰርዝ",
+        "አዎ ሰርዝ",
+        "አዎ አጥፋ",
+    }
+)
+_BULK_DELETE_QUESTION_SCOPES: tuple[tuple[BulkDeleteScope, str], ...] = (
+    ("inventory_adjustment", "inventory adjustment"),
+    ("customer_debt", "customer debt"),
+    ("sale", "sales record"),
+    ("expense", "expense"),
+    ("purchase", "purchase"),
+)
+
+
 @dataclass(frozen=True)
 class Continuation:
     """Original utterance and optional item/event context supplied by the caller."""
@@ -255,6 +312,8 @@ class ResolvedUtterance:
     unrelated_message: bool = False
     confirmed_new_item: str | None = None
     cancelled_multi_item: bool = False
+    bulk_delete_action: Literal["confirm", "cancel", "reask"] | None = None
+    bulk_delete_scope: BulkDeleteScope | None = None
 
 
 @dataclass(frozen=True)
@@ -265,6 +324,8 @@ class _ComposeResult:
     unrelated: bool = False
     confirmed_new_item: str | None = None
     cancelled_multi_item: bool = False
+    bulk_delete_action: Literal["confirm", "cancel", "reask"] | None = None
+    bulk_delete_scope: BulkDeleteScope | None = None
 
 
 @dataclass(frozen=True)
@@ -279,7 +340,12 @@ def resolve_utterance(text: str, continuation: Continuation | None = None) -> Re
     """Return one utterance the existing rules can interpret."""
     normalized = text.replace("\r\n", "\n").strip()
     parsed = _parse_frontend_continuation(normalized)
-    if continuation is not None and continuation.original_text.strip():
+    has_continuation = continuation is not None and (
+        bool(continuation.original_text.strip())
+        or "bulk_delete_confirmation"
+        in {field.strip().lower() for field in continuation.missing_fields}
+    )
+    if has_continuation and continuation is not None:
         original = continuation.original_text.strip()
         missing = continuation.missing_fields
         question = continuation.question
@@ -300,6 +366,12 @@ def resolve_utterance(text: str, continuation: Continuation | None = None) -> Re
         )
     else:
         composed = _ComposeResult(normalized)
+    if composed.bulk_delete_action is not None:
+        return ResolvedUtterance(
+            composed.text,
+            bulk_delete_action=composed.bulk_delete_action,
+            bulk_delete_scope=composed.bulk_delete_scope,
+        )
     if composed.cancelled_multi_item:
         return ResolvedUtterance(composed.text, cancelled_multi_item=True)
     if composed.unrelated:
@@ -354,6 +426,12 @@ def _compose(
     if "intent" in missing_set:
         # Prior turn had no active transaction (chitchat, profit, or unknown).
         return _ComposeResult(answer)
+    if "bulk_delete_confirmation" in missing_set:
+        return _handle_bulk_delete_confirmation_answer(
+            original,
+            answer,
+            question=question,
+        )
     multi_reply = parse_multi_item_reply(original, answer, question=question)
     if multi_reply is not None:
         if multi_reply.cancelled:
@@ -372,6 +450,13 @@ def _compose(
 
     if "period" in missing_set:
         return _handle_period_clarification_answer(original, answer)
+
+    container_prefix = _try_resolve_container_prefix(original, answer, missing_set)
+    if container_prefix is not None:
+        original, remaining_answer = container_prefix
+        if not remaining_answer:
+            return _ComposeResult(original)
+        answer = remaining_answer
 
     original = _apply_scope_question_context(original, answer, missing_set, question)
 
@@ -457,15 +542,21 @@ def _compose_single(
         date_reply = _handle_date_clarification_answer(original, answer)
         if date_reply is not None:
             return date_reply
-    if "quantity" in names or not names:
-        container_reply = _handle_container_quantity_answer(original, answer)
-        if container_reply is not None:
-            return container_reply
+    container_reply = _handle_container_quantity_answer(
+        original,
+        answer,
+        explicit_only="quantity" not in names and bool(names),
+    )
+    if container_reply is not None:
+        return container_reply
 
     cleaned_answer = _strip_polite_prefix(answer)
     scope = _SCOPE_ANSWER_RE.match(cleaned_answer)
     if scope is not None:
         return _ComposeResult(_ensure_cue(original, _scope_cue(scope.group("cue"))))
+
+    if _is_non_price_container_count(original, cleaned_answer):
+        return _ComposeResult(original)
 
     bare = _BARE_NUMBER_RE.match(cleaned_answer)
     if bare is not None:
@@ -1187,6 +1278,24 @@ _CONTAINER_PER_BEFORE_RE = re.compile(
     rf"\s+(?:has|contains?|holds?|is)\s+(?P<num>{NUMBER_EXPR})(?:\s+\S+){{0,2}}\s*[.!?]*$",
     re.IGNORECASE,
 )
+_CONTAINER_EXPLICIT_PER_RE = re.compile(
+    r"^(?:(?:there\s+(?:are|is)|it\s+has|they\s+have|contains?|about|around)\s+)?"
+    rf"(?P<num>{NUMBER_EXPR})"
+    r"(?:\s+(?:units?|pcs?|pieces?|items?|[A-Za-z\u1200-\u137F]+))?"
+    r"\s+(?:"
+    rf"(?:in\s+|per\s+)?each\s+(?:{_CONTAINER_ALT})|"
+    rf"per\s+(?:{_CONTAINER_ALT})|"
+    rf"in\s+(?:a|an|one|1|the|every)\s+(?:{_CONTAINER_ALT})|"
+    rf"a\s+(?:{_CONTAINER_ALT})"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_EXPLICIT_PER_BEFORE_RE = re.compile(
+    rf"^(?:each|every)\s+(?:{_CONTAINER_ALT})"
+    rf"\s+(?:has|contains?|holds?|is)\s+(?P<num>{NUMBER_EXPR})(?:\s+\S+){{0,2}}\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_CANONICAL_KEYS = frozenset(canonical_item_key(unit) for unit in CONTAINER_UNITS)
 _CONTAINER_DIRECT_TOTAL_RE = re.compile(
     r"^(?:(?:that(?:'s|\s+is)|it(?:'s|\s+is)|there\s+are)\s+)?"
     rf"(?P<num>{NUMBER_EXPR})"
@@ -1230,6 +1339,8 @@ def _replace_container_quantity(
 def _handle_container_quantity_answer(
     original: str,
     answer: str,
+    *,
+    explicit_only: bool = False,
 ) -> _ComposeResult | None:
     orig_ev = analyze(original)
     if (
@@ -1239,7 +1350,7 @@ def _handle_container_quantity_answer(
     ):
         return None
     cleaned = _strip_polite_prefix(answer)
-    if not cleaned:
+    if not cleaned or CURRENCY_RE.search(cleaned) is not None:
         return None
 
     final_qty: Decimal | None = None
@@ -1251,16 +1362,21 @@ def _handle_container_quantity_answer(
         if val is not None and val > 0 and val <= MAX_QUANTITY:
             final_qty = val
     else:
-        per_match = _CONTAINER_PER_AFTER_RE.match(cleaned) or _CONTAINER_PER_BEFORE_RE.match(
-            cleaned
-        )
+        if explicit_only:
+            per_match = _CONTAINER_EXPLICIT_PER_RE.match(
+                cleaned
+            ) or _CONTAINER_EXPLICIT_PER_BEFORE_RE.match(cleaned)
+        else:
+            per_match = _CONTAINER_PER_AFTER_RE.match(cleaned) or _CONTAINER_PER_BEFORE_RE.match(
+                cleaned
+            )
         if per_match is not None:
             per_val = _parse_number(per_match.group("num"))
             if per_val is not None and per_val > 0:
                 multiplied = orig_ev.container_quantity * per_val
                 if multiplied.is_finite() and 0 < multiplied <= MAX_QUANTITY:
                     final_qty = multiplied
-        else:
+        elif not explicit_only:
             direct_match = _CONTAINER_DIRECT_TOTAL_RE.match(
                 cleaned
             ) or _CONTAINER_TOTAL_LEAD_RE.match(cleaned)
@@ -1296,6 +1412,148 @@ def _handle_container_quantity_answer(
     ):
         rewritten = _ensure_cue(rewritten, "total")
     return _ComposeResult(rewritten)
+
+
+def _is_explicit_container_clause(text: str) -> bool:
+    cleaned = _strip_polite_prefix(text)
+    if not cleaned or CURRENCY_RE.search(cleaned) is not None:
+        return False
+    return (
+        _CONTAINER_RECORD_AS_RE.match(cleaned) is not None
+        or _CONTAINER_KEEP_UNIT_RE.match(cleaned) is not None
+        or _CONTAINER_EXPLICIT_PER_RE.match(cleaned) is not None
+        or _CONTAINER_EXPLICIT_PER_BEFORE_RE.match(cleaned) is not None
+    )
+
+
+def _is_same_price_as_original(clause: str, orig_ev: Evidence) -> bool:
+    if orig_ev.money is None or _is_explicit_container_clause(clause):
+        return False
+    num_match = NUMBER_RE.search(clause)
+    if num_match is None:
+        return False
+    parsed = _parse_number(num_match.group(1))
+    return parsed is not None and parsed == orig_ev.money
+
+
+def _try_resolve_container_prefix(
+    original: str,
+    answer: str,
+    missing_set: set[str],
+) -> tuple[str, str] | None:
+    """Resolve a container-quantity answer or leading clause before scope handling."""
+    orig_ev = analyze(original)
+    if (
+        orig_ev.container_unit is None
+        or orig_ev.container_quantity is None
+        or not orig_ev.item
+    ):
+        return None
+
+    allow_ambiguous_bare = "quantity" in missing_set or not missing_set
+
+    whole = _handle_container_quantity_answer(
+        original,
+        answer,
+        explicit_only=not allow_ambiguous_bare,
+    )
+    if whole is not None:
+        return whole.text, ""
+
+    for sep_pattern in (_ANSWER_PART_SPLIT_RE, re.compile(r",\s+")):
+        split_match = sep_pattern.search(answer)
+        if split_match is None:
+            continue
+        first = answer[: split_match.start()].strip()
+        rest = answer[split_match.end() :].strip()
+        if not first or not rest:
+            continue
+        if (
+            "amount_scope" in missing_set
+            and "quantity" not in missing_set
+            and _is_same_price_as_original(first, orig_ev)
+        ):
+            continue
+        resolved = _handle_container_quantity_answer(original, first)
+        if resolved is not None:
+            return resolved.text, rest
+
+    return None
+
+
+def _is_non_price_container_count(original: str, cleaned_answer: str) -> bool:
+    """Return True when a leftover per-container count phrase must not be parsed as money."""
+    if CURRENCY_RE.search(cleaned_answer) is not None:
+        return False
+    if (
+        _CONTAINER_EXPLICIT_PER_RE.match(cleaned_answer) is None
+        and _CONTAINER_EXPLICIT_PER_BEFORE_RE.match(cleaned_answer) is None
+    ):
+        return False
+    orig_ev = analyze(original)
+    if orig_ev.money is None:
+        return False
+    if orig_ev.item and canonical_item_key(orig_ev.item) in _CONTAINER_CANONICAL_KEYS:
+        return False
+    return True
+
+
+def _normalize_bulk_reply(text: str) -> str:
+    cleaned = text.strip().lower().replace("\u2019", "'")
+    cleaned = re.sub(r"[.,!?;:\"`()\[\]{}።፣፤፥፦፧፨\-_/]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" '")
+    return cleaned
+
+
+def _infer_bulk_delete_scope(
+    original: str,
+    question: str | None,
+) -> BulkDeleteScope:
+    detected = detect_bulk_delete_scope(original)
+    if detected is not None:
+        return detected
+    if question:
+        lowered = question.lower()
+        for scope, needle in _BULK_DELETE_QUESTION_SCOPES:
+            if needle in lowered:
+                return scope
+    return "all"
+
+
+def _classify_bulk_reply(text: str) -> Literal["confirm", "cancel"] | None:
+    normalized = _normalize_bulk_reply(text)
+    if not normalized:
+        return None
+    if normalized in _BULK_DELETE_CANCEL_REPLIES:
+        return "cancel"
+    if normalized.startswith("no ") and normalized[3:] in _BULK_DELETE_CANCEL_REPLIES:
+        return "cancel"
+    if normalized in _BULK_DELETE_CONFIRM_REPLIES:
+        return "confirm"
+    return None
+
+
+def _handle_bulk_delete_confirmation_answer(
+    original: str,
+    answer: str,
+    *,
+    question: str | None = None,
+) -> _ComposeResult:
+    scope = _infer_bulk_delete_scope(original, question)
+    decision = _classify_bulk_reply(answer)
+    if decision is None:
+        raw_parts = [
+            part.strip()
+            for part in _ANSWER_PART_SPLIT_RE.split(answer.strip())
+            if part.strip()
+        ]
+        if len(raw_parts) > 1:
+            decision = _classify_bulk_reply(raw_parts[-1])
+    if decision == "cancel":
+        return _ComposeResult(answer, bulk_delete_action="cancel", bulk_delete_scope=scope)
+    if decision == "confirm":
+        return _ComposeResult(answer, bulk_delete_action="confirm", bulk_delete_scope=scope)
+    return _ComposeResult(answer, bulk_delete_action="reask", bulk_delete_scope=scope)
 
 
 def _handle_period_clarification_answer(original: str, answer: str) -> _ComposeResult:

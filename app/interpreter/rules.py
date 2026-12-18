@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Literal
 
 from app.interpreter.normalization import (
     MAX_AMOUNT,
@@ -609,6 +610,178 @@ _ASSERTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+BulkDeleteScope = Literal[
+    "all",
+    "sale",
+    "expense",
+    "purchase",
+    "customer_debt",
+    "inventory_adjustment",
+]
+
+_BULK_DELETE_EVENT_TYPES: dict[BulkDeleteScope, tuple[str, ...] | None] = {
+    "all": None,
+    "sale": ("sale",),
+    "expense": ("expense",),
+    "purchase": ("purchase",),
+    "customer_debt": ("customer_debt",),
+    "inventory_adjustment": ("inventory_adjustment",),
+}
+
+_BULK_EN_LEAD = (
+    r"^(?:please\s+)?"
+    r"(?:(?:i\s+)?(?:want\s+to|would\s+like\s+to|need\s+to)\s+|"
+    r"(?:can|could)\s+you\s+(?:please\s+)?)?"
+)
+_BULK_EN_VERB = r"(?:delete|clear|wipe(?:\s+out)?|erase|remove|reset|purge)"
+_BULK_EN_ALL_DET = r"all(?:\s+of)?(?:\s+(?:my|our|the|active))*"
+_BULK_EN_TAIL = r"(?:\s+please)?\s*[.!?]*$"
+
+_BULK_AM_LEAD = r"^(?:(?:እባክህ|እባክሽ|እባክዎ|እባክዎን)\s+)?"
+_BULK_AM_VERB = r"(?:ሰርዝ|ሰርዝልኝ|አጥፋ|አጥፋልኝ|አጽዳ|አፅዳ)"
+_BULK_AM_TAIL = r"\s*[.!?።]*$"
+
+_BULK_DELETE_PATTERNS: tuple[tuple[BulkDeleteScope, re.Pattern[str]], ...] = (
+    (
+        "inventory_adjustment",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"(?:inventory|stock)\s+adjustments?(?:\s+records?)?{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "inventory_adjustment",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም\s+የክምችት\s+(?:ለውጦቼን|ለውጦችን|ለውጦች|ለውጥ)|"
+            r"የክምችት\s+(?:ለውጦቼን|ለውጦችን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+    (
+        "customer_debt",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"(?:customer\s+)?debts?(?:\s+records?)?{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "customer_debt",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም\s+(?:የደንበኛ\s+)?(?:ዕዳዎቼን|ዕዳዎችን|ዕዳዎች|ዕዳ|እዳዎቼን|እዳዎችን|እዳዎች|እዳ)|"
+            r"(?:የደንበኛ\s+)?(?:ዕዳዎቼን|ዕዳዎችን|እዳዎቼን|እዳዎችን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+    (
+        "sale",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"sales?(?:\s+records?)?{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "sale",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም\s+(?:ሽያጮቼን|ሽያጮችን|ሽያጮች|ሽያጭ)|"
+            r"(?:ሽያጮቼን|ሽያጮችን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+    (
+        "expense",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"expenses?(?:\s+records?)?{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "expense",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም\s+(?:ወጪዎቼን|ወጪዎችን|ወጪዎች|ወጪ)|"
+            r"(?:ወጪዎቼን|ወጪዎችን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+    (
+        "purchase",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"purchases?(?:\s+records?)?{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "purchase",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም\s+(?:ግዢዎቼን|ግዢዎችን|ግዢዎች|ግዢ|ግዥዎቼን|ግዥዎችን|ግዥ)|"
+            r"(?:ግዢዎቼን|ግዢዎችን|ግዥዎቼን|ግዥዎችን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+    (
+        "all",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+(?:everything|all\s+of\s+it){_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "all",
+        re.compile(
+            rf"{_BULK_EN_LEAD}reset\s+(?:all(?:\s+of)?\s+)?"
+            r"(?:(?:my|our|the|active)\s+)*"
+            rf"(?:data|records?|transactions?|entries|history|events?|business\s+data)"
+            rf"{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "all",
+        re.compile(
+            rf"{_BULK_EN_LEAD}{_BULK_EN_VERB}\s+{_BULK_EN_ALL_DET}\s+"
+            rf"(?:data|records?|transactions?|entries|history|events?|business\s+data)"
+            rf"{_BULK_EN_TAIL}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "all",
+        re.compile(
+            rf"{_BULK_AM_LEAD}"
+            r"(?:ሁሉንም(?:\s+(?:መዝገቦቼን|መዝገቦችን|መዝገቦች|ዳታዬን|ዳታውን|ዳታ|"
+            r"መረጃዎቼን|መረጃዎችን|መረጃ|ግብይቶቼን|ግብይቶችን))?|"
+            r"(?:መዝገቦቼን|መዝገቦችን|ዳታዬን|ዳታውን|መረጃዎቼን|ግብይቶቼን)\s+ሁሉ)"
+            rf"\s+{_BULK_AM_VERB}{_BULK_AM_TAIL}",
+        ),
+    ),
+)
+
+
+def bulk_delete_event_types(scope: BulkDeleteScope) -> list[str] | None:
+    """Return the event_types list for a bulk delete scope, or None for 'all'."""
+    types = _BULK_DELETE_EVENT_TYPES.get(scope)
+    return list(types) if types is not None else None
+
+
+def detect_bulk_delete_scope(text: str) -> BulkDeleteScope | None:
+    """Detect an explicit bulk wipe/clear/reset request, returning its scope."""
+    stripped = re.sub(r"\s+", " ", text.strip())
+    if not stripped:
+        return None
+    for scope, pattern in _BULK_DELETE_PATTERNS:
+        if pattern.match(stripped) is not None:
+            return scope
+    return None
+
 
 @dataclass
 class Evidence:
@@ -667,6 +840,7 @@ class Evidence:
     etb_equivalent: Decimal | None = None
     etb_equivalent_is_unit: bool = False
     fx_foreign_currency: str | None = None
+    bulk_delete_scope: BulkDeleteScope | None = None
 
 
 def is_chitchat(text: str) -> bool:
@@ -709,7 +883,12 @@ def is_query(text: str) -> bool:
     stripped = text.strip()
     if _ASSERTION_RE.match(stripped):
         return False
-    if is_chitchat(stripped) or is_compound_request(stripped) or is_profit_query(stripped):
+    if (
+        is_chitchat(stripped)
+        or is_compound_request(stripped)
+        or is_profit_query(stripped)
+        or detect_bulk_delete_scope(stripped) is not None
+    ):
         return False
     if stripped.endswith("?"):
         return True
@@ -733,6 +912,11 @@ def analyze(text: str) -> Evidence:
         return evidence
     if is_profit_query(original):
         evidence.speech = "unsupported_profit"
+        return evidence
+    bulk_scope = detect_bulk_delete_scope(original)
+    if bulk_scope is not None:
+        evidence.speech = "bulk_delete"
+        evidence.bulk_delete_scope = bulk_scope
         return evidence
     if is_query(original):
         evidence.speech = "query"
@@ -1297,6 +1481,17 @@ def _is_money(
         )
         is not None
     ):
+        if (
+            has_prior_money
+            and re.match(rf"\s+per\s+(?:{_CONTAINER_ALT})\b", after, re.IGNORECASE) is not None
+            and re.search(
+                r"\b(?:for|at|price(?:\s+of|\s+is|\s+was)?)\s*$",
+                before,
+                re.IGNORECASE,
+            )
+            is None
+        ):
+            return False
         return True
     if re.search(
         r"\b(?:with\s+(?:a\s+)?(?:unit\s+)?price(?:\s+of)?|"
