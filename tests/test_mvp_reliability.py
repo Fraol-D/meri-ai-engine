@@ -607,7 +607,7 @@ def test_self_correction_sentence_end_restatement_uses_last_amount() -> None:
         },
     }
 
-    direct = _interpret("I bought 10 cartons of stock for 70,000. 80,000 ETB total")
+    direct = _interpret("I bought 10 units of stock for 70,000. 80,000 ETB total")
     assert direct == {
         "type": "create_event",
         "event_type": "purchase",

@@ -38,8 +38,21 @@ UNIT_WORD_LIST: tuple[str, ...] = (
     "l",
     "box",
     "boxes",
+    "crate",
+    "crates",
+    "sack",
+    "sacks",
+    "bag",
+    "bags",
+    "tray",
+    "trays",
+    "case",
+    "cases",
+    "bale",
+    "bales",
     "dozen",
     "dozens",
+    "gross",
     "pack",
     "packs",
     "packet",
@@ -56,9 +69,111 @@ UNIT_WORD_LIST: tuple[str, ...] = (
     "meters",
     "metre",
     "metres",
+    "ደርዘን",
+    "ካርቶን",
+    "ሳጥን",
+    "ጆንያ",
+    "እሽግ",
 )
 
 UNIT_WORDS: frozenset[str] = frozenset(UNIT_WORD_LIST)
+
+EXACT_COUNT_UNITS: dict[str, int] = {
+    "dozen": 12,
+    "dozens": 12,
+    "ደርዘን": 12,
+    "gross": 144,
+}
+HALF_DOZEN_COUNT = 6
+
+CONTAINER_UNIT_LIST: tuple[str, ...] = (
+    "crate",
+    "crates",
+    "carton",
+    "cartons",
+    "box",
+    "boxes",
+    "sack",
+    "sacks",
+    "bag",
+    "bags",
+    "bundle",
+    "bundles",
+    "pack",
+    "packs",
+    "packet",
+    "packets",
+    "tray",
+    "trays",
+    "case",
+    "cases",
+    "bale",
+    "bales",
+    "ካርቶን",
+    "ሳጥን",
+    "ጆንያ",
+    "እሽግ",
+)
+CONTAINER_UNITS: frozenset[str] = frozenset(CONTAINER_UNIT_LIST)
+ETHIOPIC_CONTAINER_UNITS: frozenset[str] = frozenset({"ካርቶን", "ሳጥን", "ጆንያ", "እሽግ"})
+
+_CONTAINER_SINGULAR: dict[str, str] = {
+    "crate": "crate",
+    "crates": "crate",
+    "carton": "carton",
+    "cartons": "carton",
+    "box": "box",
+    "boxes": "box",
+    "sack": "sack",
+    "sacks": "sack",
+    "bag": "bag",
+    "bags": "bag",
+    "bundle": "bundle",
+    "bundles": "bundle",
+    "pack": "pack",
+    "packs": "pack",
+    "packet": "packet",
+    "packets": "packet",
+    "tray": "tray",
+    "trays": "tray",
+    "case": "case",
+    "cases": "case",
+    "bale": "bale",
+    "bales": "bale",
+    "ካርቶን": "ካርቶን",
+    "ሳጥን": "ሳጥን",
+    "ጆንያ": "ጆንያ",
+    "እሽግ": "እሽግ",
+}
+_CONTAINER_PLURAL: dict[str, str] = {
+    "crate": "crates",
+    "carton": "cartons",
+    "box": "boxes",
+    "sack": "sacks",
+    "bag": "bags",
+    "bundle": "bundles",
+    "pack": "packs",
+    "packet": "packets",
+    "tray": "trays",
+    "case": "cases",
+    "bale": "bales",
+    "ካርቶን": "ካርቶን",
+    "ሳጥን": "ሳጥን",
+    "ጆንያ": "ጆንያ",
+    "እሽግ": "እሽግ",
+}
+
+
+def singular_container_unit(unit: str) -> str:
+    """Return the singular display form of a container unit word."""
+    key = unit.strip().lower()
+    return _CONTAINER_SINGULAR.get(key, key)
+
+
+def plural_container_unit(unit: str) -> str:
+    """Return the plural display form of a container unit word."""
+    sing = singular_container_unit(unit)
+    return _CONTAINER_PLURAL.get(sing, sing)
 
 _UNIT_ALT = "|".join(sorted(UNIT_WORDS, key=len, reverse=True))
 # Leading "<unit> of <item>" (works with or without a preceding quantity).

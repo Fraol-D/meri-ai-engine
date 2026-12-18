@@ -41,12 +41,12 @@ def _interpret(
             },
         ),
         (
-            "someone bought 3 bags of teff from me for 4,500 birr in total",
+            "someone bought 3 jars of honey from me for 4,500 birr in total",
             {
                 "type": "create_event",
                 "event_type": "sale",
                 "data": {
-                    "item": "bags of teff",
+                    "item": "jars of honey",
                     "quantity": 3,
                     "amount": 4500,
                     "currency": "ETB",
@@ -228,14 +228,14 @@ def test_ethiopian_small_business_phrasings(text: str, expected: dict) -> None:
 
 
 def test_bought_from_me_without_scope_asks_scope_and_resolves() -> None:
-    original = "someone bought 3 bags of teff from me for 4,500 birr"
+    original = "someone bought 3 jars of honey from me for 4,500 birr"
     turn1 = _interpret(original)
     assert turn1["type"] == "clarification"
     assert turn1["missing_fields"] == ["amount_scope"]
     assert turn1["options"] == ["Total", "Each"]
     assert "4,500 birr" in turn1["question"]
-    assert "bags of teff" in turn1["question"]
-    assert "per bag of teff" in turn1["question"]
+    assert "jars of honey" in turn1["question"]
+    assert "per jar of honey" in turn1["question"]
 
     total_res = _interpret(
         "total",
@@ -245,7 +245,7 @@ def test_bought_from_me_without_scope_asks_scope_and_resolves() -> None:
         "type": "create_event",
         "event_type": "sale",
         "data": {
-            "item": "bags of teff",
+            "item": "jars of honey",
             "quantity": 3,
             "amount": 4500,
             "currency": "ETB",
@@ -260,7 +260,7 @@ def test_bought_from_me_without_scope_asks_scope_and_resolves() -> None:
         "type": "create_event",
         "event_type": "sale",
         "data": {
-            "item": "bags of teff",
+            "item": "jars of honey",
             "quantity": 3,
             "amount": 13500,
             "currency": "ETB",

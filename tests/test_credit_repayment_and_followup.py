@@ -746,13 +746,13 @@ def test_followup_complete_new_event_and_query_stay_normal_with_recent_event() -
 
     new_sale = _post(
         client,
-        "I sold 2 bags at 300 each",
+        "I sold 2 belts at 300 each",
         context={"recent_event": _RECENT_SALE},
     )
     assert new_sale == {
         "type": "create_event",
         "event_type": "sale",
-        "data": {"item": "bags", "quantity": 2, "amount": 600, "currency": "ETB"},
+        "data": {"item": "belts", "quantity": 2, "amount": 600, "currency": "ETB"},
     }
 
     new_repayment = _post(
@@ -778,7 +778,7 @@ def test_followup_complete_new_event_and_query_stay_normal_with_recent_event() -
         client,
         "500 each",
         context={
-            "original_text": "I sold 2 bags",
+            "original_text": "I sold 2 belts",
             "previous_result": {
                 "type": "clarification",
                 "missing_fields": ["amount"],
@@ -790,7 +790,7 @@ def test_followup_complete_new_event_and_query_stay_normal_with_recent_event() -
     assert pending == {
         "type": "create_event",
         "event_type": "sale",
-        "data": {"item": "bags", "quantity": 2, "amount": 1000, "currency": "ETB"},
+        "data": {"item": "belts", "quantity": 2, "amount": 1000, "currency": "ETB"},
     }
 
 

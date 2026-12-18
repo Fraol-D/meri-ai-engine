@@ -83,12 +83,14 @@ _DIGIT_SUFFIX = (
     rf"(?:[kK](?![A-Za-z])|"
     rf"\s+(?:million|thousand|hundred|ሺህ|ሺ|መቶ)(?![{_WORD_CHAR}]))?"
 )
+_BEFORE_DIGIT_OK = rf"(?:(?<![{_WORD_CHAR}-])|(?<=\sበ)|(?<=^በ))"
+_BEFORE_SIGNED_NEG_OK = rf"(?:(?<![{_WORD_CHAR}])|(?<=\sበ)|(?<=^በ))"
 _SIGNED_DIGIT_EXPR = (
-    rf"(?:(?<![{_WORD_CHAR}])-{_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_])|"
-    rf"(?<![{_WORD_CHAR}-]){_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_]))"
+    rf"(?:{_BEFORE_SIGNED_NEG_OK}-{_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_])|"
+    rf"{_BEFORE_DIGIT_OK}{_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_]))"
 )
 _UNSIGNED_DIGIT_EXPR = (
-    rf"(?<![{_WORD_CHAR}-]){_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_])"
+    rf"{_BEFORE_DIGIT_OK}{_DIGIT_CORE}{_DIGIT_SUFFIX}(?![A-Za-z0-9_])"
 )
 
 _EN_UNIT = r"(?:zero|one|two|three|four|five|six|seven|eight|nine)"

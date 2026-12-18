@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 from app.interpreter.corrections import (
     normalize_inline_corrections,
@@ -16,10 +17,12 @@ from app.interpreter.corrections import (
 )
 from app.interpreter.multi_item import parse_multi_item_reply
 from app.interpreter.normalization import (
+    MAX_QUANTITY,
     find_concrete_dates,
     mask_spans,
     scan_concrete_dates,
     strip_concrete_dates,
+    to_json_number,
 )
 from app.interpreter.references import (
     extract_stock_query_item,
@@ -27,6 +30,7 @@ from app.interpreter.references import (
     rewrite_reference_in_text,
 )
 from app.interpreter.rules import (
+    _BUSINESS_SUMMARY_QUERY_RE,
     _ETB_CUR_EXPR,
     _FX_EQUATION_RE,
     _FX_PAREN_ETB_RE,
@@ -47,7 +51,12 @@ from app.interpreter.rules import (
     analyze,
     is_query,
 )
-from app.interpreter.units import UNIT_WORDS, canonical_item_key, is_unit_word
+from app.interpreter.units import (
+    CONTAINER_UNITS,
+    UNIT_WORDS,
+    canonical_item_key,
+    is_unit_word,
+)
 from app.schemas.requests import RecentEvent
 
 # The production frontend posts one string. It has no context object.
@@ -107,7 +116,7 @@ _NEW_REQUEST_RE = re.compile(
     r"(?:refund(?:ed)?|return(?:ed)?|undo)\s+|"
     r"cancel\s+(?:(?:the|last|that|this)\s+)*(?:.+?\s+)?sale\b|"
     r"stock(?:ed|ing)?\s+in\b|"
-    r"(?:record|add)\s+|"
+    r"(?:record(?!\s+(?:it\s+)?as\b)|add)\s+|"
     r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|"
     r"thanks|thank\s+you|yo|sup)\b)",
     re.IGNORECASE,
@@ -163,6 +172,30 @@ _FX_REPLY_BARE_RATE_RE = re.compile(
 )
 _FX_REPLY_CUE_PREFIX_RE = re.compile(
     r"^(?:(?:actually|sorry|no+|nope|i\s+meant?|make\s+it|use)\s*[,:\-]*\s*)+",
+    re.IGNORECASE,
+)
+_PERIOD_ANSWER_PREFIX_RE = re.compile(
+    r"^(?:(?:please|for|in|during|from|on|of|show|check|make\s+it)\s+)+",
+    re.IGNORECASE,
+)
+_PERIOD_ANSWER_SUFFIX_RE = re.compile(r"(?:\s+please)+$", re.IGNORECASE)
+_PERIOD_ANSWER_RE = re.compile(
+    r"^(?:"
+    r"today|tonight|yesterday|tomorrow|"
+    r"(?:this|the|last|next|past)\s+(?:week|month|year|day|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"(?:last|past|next|in)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)|"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)\s+ago|"
+    r"all[\s-]+time|overall|so\s+far|ever|lifetime|"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+    r"(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s+\d{4})?|"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"ዛሬ|ትናንትና|ትላንትና|ትናንት|ትላንት|ነገ|"
+    r"ይህ\s+(?:ሳምንት|ወር|ዓመት)|ባለፈው\s+(?:ሳምንት|ወር|ዓመት)|"
+    r"የሚቀጥለው\s+(?:ሳምንት|ወር|ዓመት)|ሁልጊዜ"
+    r")$",
     re.IGNORECASE,
 )
 _TOTAL_CUES = {
@@ -337,6 +370,9 @@ def _compose(
     if not original:
         return _ComposeResult(answer)
 
+    if "period" in missing_set:
+        return _handle_period_clarification_answer(original, answer)
+
     original = _apply_scope_question_context(original, answer, missing_set, question)
 
     if "exchange_rate" in missing_set and len(_split_answer_parts(answer)) == 1:
@@ -421,6 +457,10 @@ def _compose_single(
         date_reply = _handle_date_clarification_answer(original, answer)
         if date_reply is not None:
             return date_reply
+    if "quantity" in names or not names:
+        container_reply = _handle_container_quantity_answer(original, answer)
+        if container_reply is not None:
+            return container_reply
 
     cleaned_answer = _strip_polite_prefix(answer)
     scope = _SCOPE_ANSWER_RE.match(cleaned_answer)
@@ -551,6 +591,21 @@ def _apply_scope_question_context(
     updated = original
 
     if (
+        orig_ev.container_unit is not None
+        and orig_ev.item
+        and q_qty is not None
+    ):
+        q_qty_dec = _parse_number(q_qty)
+        if q_qty_dec is not None and q_qty_dec > 0:
+            updated = _replace_container_quantity(
+                updated,
+                orig_ev.container_unit,
+                orig_ev.item,
+                q_qty_dec,
+            )
+            orig_ev = analyze(updated)
+
+    if (
         orig_ev.money is None
         and "amount" not in missing_set
         and orig_ev.speech in {"sale", "purchase", "sale_return", "customer_debt"}
@@ -626,7 +681,9 @@ def _price_is_the_total(
         return False
     evidence = analyze(original)
     if evidence.speech in {"sale", "purchase", "sale_return", "customer_debt"}:
-        if evidence.quantity is not None and evidence.quantity == 1:
+        if evidence.quantity is not None and (
+            evidence.quantity == 1 or evidence.single_pack_quantity
+        ):
             return True
         return False
     if evidence.money is None:
@@ -774,6 +831,7 @@ def _is_new_request(answer: str) -> bool:
     return (
         _NEW_REQUEST_RE.match(stripped) is not None
         or _INVENTORY_VALUE_QUERY_RE.match(stripped) is not None
+        or _BUSINESS_SUMMARY_QUERY_RE.match(stripped) is not None
     )
 
 
@@ -1099,6 +1157,168 @@ def _handle_exchange_rate_clarification_answer(
         return _ComposeResult(f"{base} (exchange rate {raw_num}).")
 
     return None
+
+
+_CONTAINER_ALT = "|".join(sorted(CONTAINER_UNITS, key=len, reverse=True))
+_CONTAINER_RECORD_AS_RE = re.compile(
+    rf"^(?:record|keep|save|log|use)(?:\s+it)?(?:\s+as)?\s+(?P<num>{NUMBER_EXPR})"
+    rf"(?:\s+(?:{_CONTAINER_ALT}))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_KEEP_UNIT_RE = re.compile(
+    rf"^(?:just\s+)?(?P<num>{NUMBER_EXPR})\s+(?P<unit>{_CONTAINER_ALT})\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_PER_AFTER_RE = re.compile(
+    r"^(?:(?:there\s+(?:are|is)|it\s+has|they\s+have|contains?|about|around)\s+)?"
+    rf"(?P<num>{NUMBER_EXPR})"
+    r"(?:\s+(?:units?|pcs?|pieces?|items?|[A-Za-z\u1200-\u137F]+))?"
+    r"\s+(?:"
+    rf"(?:in\s+|per\s+)?each(?:\s+(?:{_CONTAINER_ALT}|one))?|"
+    rf"per\s+(?:{_CONTAINER_ALT}|one|unit)|"
+    rf"in\s+(?:a|an|one|1|the|every)\s+(?:{_CONTAINER_ALT})|"
+    rf"a\s+(?:{_CONTAINER_ALT})|"
+    r"apiece"
+    r")\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_PER_BEFORE_RE = re.compile(
+    rf"^(?:each|every)(?:\s+(?:{_CONTAINER_ALT}|one))?"
+    rf"\s+(?:has|contains?|holds?|is)\s+(?P<num>{NUMBER_EXPR})(?:\s+\S+){{0,2}}\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_DIRECT_TOTAL_RE = re.compile(
+    r"^(?:(?:that(?:'s|\s+is)|it(?:'s|\s+is)|there\s+are)\s+)?"
+    rf"(?P<num>{NUMBER_EXPR})"
+    r"(?:\s+(?:units?|pcs?|pieces?|items?|in\s+total|total(?:\s+units?)?|"
+    r"altogether|all\s+together))*"
+    r"\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_CONTAINER_TOTAL_LEAD_RE = re.compile(
+    rf"^(?:the\s+)?total(?:\s+(?:is|units?))?\s+(?P<num>{NUMBER_EXPR})(?:\s+units?)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def _replace_container_quantity(
+    original: str,
+    container_unit: str,
+    item: str,
+    new_qty: Decimal,
+) -> str:
+    qty_str = str(to_json_number(new_qty))
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_\u1200-\u137F])(?:{NUMBER_EXPR}|an|a)\s+"
+        rf"{re.escape(container_unit)}(?:\s+of)?(?=\s+{re.escape(item)})",
+        re.IGNORECASE,
+    )
+    if pattern.search(original) is not None:
+        rewritten = pattern.sub(qty_str, original, count=1)
+        return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+    fallback = re.compile(
+        rf"(?<![A-Za-z0-9_\u1200-\u137F])(?:{NUMBER_EXPR}|an|a)\s+"
+        rf"{re.escape(container_unit)}(?:\s+of\b)?",
+        re.IGNORECASE,
+    )
+    if fallback.search(original) is not None:
+        rewritten = fallback.sub(qty_str, original, count=1)
+        return rewritten if rewritten.endswith(".") else f"{rewritten.rstrip('.!?')}."
+    return original
+
+
+def _handle_container_quantity_answer(
+    original: str,
+    answer: str,
+) -> _ComposeResult | None:
+    orig_ev = analyze(original)
+    if (
+        orig_ev.container_unit is None
+        or orig_ev.container_quantity is None
+        or not orig_ev.item
+    ):
+        return None
+    cleaned = _strip_polite_prefix(answer)
+    if not cleaned:
+        return None
+
+    final_qty: Decimal | None = None
+    record_match = _CONTAINER_RECORD_AS_RE.match(cleaned) or _CONTAINER_KEEP_UNIT_RE.match(
+        cleaned
+    )
+    if record_match is not None:
+        val = _parse_number(record_match.group("num"))
+        if val is not None and val > 0 and val <= MAX_QUANTITY:
+            final_qty = val
+    else:
+        per_match = _CONTAINER_PER_AFTER_RE.match(cleaned) or _CONTAINER_PER_BEFORE_RE.match(
+            cleaned
+        )
+        if per_match is not None:
+            per_val = _parse_number(per_match.group("num"))
+            if per_val is not None and per_val > 0:
+                multiplied = orig_ev.container_quantity * per_val
+                if multiplied.is_finite() and 0 < multiplied <= MAX_QUANTITY:
+                    final_qty = multiplied
+        else:
+            direct_match = _CONTAINER_DIRECT_TOTAL_RE.match(
+                cleaned
+            ) or _CONTAINER_TOTAL_LEAD_RE.match(cleaned)
+            if direct_match is not None:
+                val = _parse_number(direct_match.group("num"))
+                if val is not None and val > 0 and val <= MAX_QUANTITY:
+                    final_qty = val
+            else:
+                item_num_re = re.compile(
+                    rf"^(?P<num>{NUMBER_EXPR})\s+{re.escape(orig_ev.item)}s?"
+                    r"(?:\s+(?:total|in\s+total))?\s*[.!?]*$",
+                    re.IGNORECASE,
+                )
+                item_match = item_num_re.match(cleaned)
+                if item_match is not None:
+                    val = _parse_number(item_match.group("num"))
+                    if val is not None and val > 0 and val <= MAX_QUANTITY:
+                        final_qty = val
+
+    if final_qty is None:
+        return None
+
+    rewritten = _replace_container_quantity(
+        original,
+        orig_ev.container_unit,
+        orig_ev.item,
+        final_qty,
+    )
+    if (
+        orig_ev.container_quantity == 1
+        and orig_ev.money is not None
+        and orig_ev.amount_scope != "unit"
+    ):
+        rewritten = _ensure_cue(rewritten, "total")
+    return _ComposeResult(rewritten)
+
+
+def _handle_period_clarification_answer(original: str, answer: str) -> _ComposeResult:
+    cleaned = _strip_polite_prefix(answer)
+    cleaned = cleaned.strip(" \t\r\n.,!?")
+    cleaned = _PERIOD_ANSWER_PREFIX_RE.sub("", cleaned).strip(" \t\r\n.,!?")
+    cleaned = _PERIOD_ANSWER_SUFFIX_RE.sub("", cleaned).strip(" \t\r\n.,!?")
+    if not cleaned:
+        return _ComposeResult(original)
+    matched = _PERIOD_ANSWER_RE.fullmatch(cleaned) is not None
+    if not matched:
+        scan = scan_concrete_dates(cleaned)
+        if scan.spans and not mask_spans(cleaned, scan.spans).strip(" \t\r\n.,!?"):
+            matched = True
+    if not matched:
+        return _ComposeResult(original)
+    normalized_period = re.sub(r"\s+", " ", cleaned).strip()
+    if normalized_period.isascii():
+        normalized_period = normalized_period.lower()
+        if normalized_period == "all-time":
+            normalized_period = "all time"
+    base = original.strip().rstrip(".!?")
+    return _ComposeResult(f"{base} {normalized_period}")
 
 
 def _handle_date_clarification_answer(original: str, answer: str) -> _ComposeResult | None:

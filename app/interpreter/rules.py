@@ -15,6 +15,7 @@ from app.interpreter.normalization import (
     mask_spans,
     normalize_currency,
     scan_concrete_dates,
+    to_json_number,
 )
 from app.interpreter.numbers import (
     NUMBER_EXPR,
@@ -25,7 +26,14 @@ from app.interpreter.numbers import (
     WORD_NUMBERS as WORD_NUMBERS,
 )
 from app.interpreter.raw import Draft
-from app.interpreter.units import strip_unit_from_item
+from app.interpreter.units import (
+    CONTAINER_UNITS,
+    ETHIOPIC_CONTAINER_UNITS,
+    EXACT_COUNT_UNITS,
+    HALF_DOZEN_COUNT,
+    UNIT_OF_PREFIX_RE,
+    strip_unit_from_item,
+)
 
 _LETTER = r"[A-Za-z\u1200-\u137F]"
 _AMHARIC_SALE_VERBS = r"ሸጥኩኝ|ሸጥኩ|ሸጨ|ሸጬ|ሸጥን"
@@ -443,7 +451,28 @@ _AMHARIC_REFUND_FOR_RE = re.compile(
     re.IGNORECASE,
 )
 _LEAD_RE = re.compile(
-    rf"^(?P<lead>a few|a lot of|lots of|some|many|several|{NUMBER_EXPR}|an|a)\s+(?P<rest>.+)$",
+    rf"^(?P<lead>a few|a lot of|lots of|some|many|several|"
+    rf"half\s+(?:a\s+)?(?:dozens?|gross)|ግማሽ\s+ደርዘን|"
+    rf"{NUMBER_EXPR}|an|a)\s+(?P<rest>.+)$",
+    re.IGNORECASE,
+)
+_EXACT_COUNT_AFTER_RE = re.compile(
+    r"^\s+(?P<unit>dozens?|gross|ደርዘን)(?![A-Za-z0-9_\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_HALF_DOZEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\u1200-\u137F])(?:half\s+(?:a\s+)?dozens?|ግማሽ\s+ደርዘን)"
+    r"(?![A-Za-z0-9_\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_ARTICLE_EXACT_COUNT_RE = re.compile(
+    r"(?<![A-Za-z0-9_\u1200-\u137F])(?P<art>an|a)\s+(?P<unit>dozens?|gross)"
+    r"(?![A-Za-z0-9_\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_CONTAINER_ALT = "|".join(sorted(CONTAINER_UNITS, key=len, reverse=True))
+_ARTICLE_CONTAINER_OF_RE = re.compile(
+    rf"(?<![A-Za-z0-9_\u1200-\u137F])(?P<art>an|a)\s+(?P<unit>{_CONTAINER_ALT})\s+of\s+\S",
     re.IGNORECASE,
 )
 _ITEM_SPLIT_RE = re.compile(
@@ -459,7 +488,7 @@ _ITEM_SPLIT_RE = re.compile(
     r"the\s+other\s+day|"
     r"(?:that\s+)?(?:i|we)\s+(?:sold|bought|purchased|refunded|gave\s+back)"
     r")\b"
-    r"|\s+(?:በ(?:\s+|$)|ብር|ዶላር|ዩሮ|ፓውንድ|እና|እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ|"
+    r"|\s+(?:በ(?:\s+|\d|$)|ብር|ዶላር|ዩሮ|ፓውንድ|እና|እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ|"
     r"ዛሬ|ትናንትና|ትላንትና|ትናንት|ትላንት)"
     rf"|\s+{_PREFIX_CUR_SYM}\s*{NUMBER_EXPR}"
     rf"|\s+{NUMBER_EXPR}\s*[$€£]"
@@ -482,7 +511,7 @@ _BUSINESS_TOPIC_RE = re.compile(
     r"returned|return|returning|refund|refunded|refunding|brought\s+back|gave\s+back|"
     r"undo|adjust|cost|costs|price|birr|br|etb|usd|dollars?|euros?|eur|pounds?|gbp|"
     r"kes|kenyan\s+shillings?|"
-    r"owe|owes|owed|debt|debts|credit|tab|inventory|stock|profit|profits|revenue|margin|"
+    r"owe|owes|owed|debt|debts|credit|tab|inventory|stock|profit|profits|revenue|margin|summary|"
     r"lost|damaged|stolen|stole|spoiled|spoil|spoilage|removed|remove|broke|broken|found)\b"
     r"|[$€£]"
     rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|"
@@ -538,6 +567,42 @@ _INVENTORY_VALUE_QUERY_RE = re.compile(
     r"(?:\s+(?:now|today|currently|right\s+now))?\s*[.!?]*$",
     re.IGNORECASE,
 )
+_QUERY_PERIOD_TAIL = (
+    r"(?:\s+(?:for|of|in|from|during|on|over))?"
+    r"\s+(?:"
+    r"today|tonight|yesterday|tomorrow|"
+    rf"(?:this|the|last|next|past)\s+(?:week|month|year|day|{_WEEKDAY})|"
+    r"(?:last|past|next|in)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)|"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)\s+ago|"
+    r"all[\s-]+time|overall|so\s+far|ever|lifetime|"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|"
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+    r"(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s+\d{4})?|"
+    r"ዛሬ|ትናንትና|ትላንትና|ትናንት|ትላንት|ነገ|"
+    r"ይህ\s+(?:ሳምንት|ወር|ዓመት)|ባለፈው\s+(?:ሳምንት|ወር|ዓመት)|"
+    r"የሚቀጥለው\s+(?:ሳምንት|ወር|ዓመት)|ሁልጊዜ"
+    r")"
+)
+_SUMMARY_TOPIC_NOUN = r"(?:sales|revenue|spending|expenses|purchases|summary|overview|report)"
+_BUSINESS_SUMMARY_QUERY_RE = re.compile(
+    r"^(?:please\s+)?"
+    r"(?:"
+    r"(?:show|tell|say|give|check|get|list|view|see|display|report|print)"
+    r"(?:\s+(?:me|us))?(?:\s+about)?"
+    r"\s+(?:(?:the|my|our|a|current|total|overall|business|daily|weekly|monthly)\s+)*"
+    rf"(?:{_SUMMARY_TOPIC_NOUN}|spend)"
+    r"|"
+    r"(?:(?:the|my|our|total|overall|business|daily|weekly|monthly)\s+)+"
+    rf"{_SUMMARY_TOPIC_NOUN}"
+    r"|"
+    r"summary"
+    r")"
+    rf"(?:{_QUERY_PERIOD_TAIL})?"
+    r"(?:\s+please)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
 _ASSERTION_RE = re.compile(
     r"^(?:(?:i|we)\s+(?:sold|bought|spent|lost|found|owe|paid|purchased|stocked\s+in)|"
     r"stock(?:ed|ing)?\s+in)\b",
@@ -558,6 +623,9 @@ class Evidence:
     direction: str | None = None
     quantity: Decimal | None = None
     quantity_surface: str | None = None
+    single_pack_quantity: bool = False
+    container_unit: str | None = None
+    container_quantity: Decimal | None = None
     money: Decimal | None = None
     money_surface: str | None = None
     currency: str | None = None
@@ -622,6 +690,7 @@ def is_compound_request(text: str) -> bool:
             clause.endswith("?")
             or _INTERROGATIVE_RE.match(clause) is not None
             or _INVENTORY_VALUE_QUERY_RE.match(clause) is not None
+            or _BUSINESS_SUMMARY_QUERY_RE.match(clause) is not None
         ):
             has_question = True
         elif not is_chitchat(clause) and _TRANSACTION_STATEMENT_RE.search(clause) is not None:
@@ -646,7 +715,9 @@ def is_query(text: str) -> bool:
         return True
     if _INTERROGATIVE_RE.match(stripped) is not None:
         return True
-    return _INVENTORY_VALUE_QUERY_RE.match(stripped) is not None
+    if _INVENTORY_VALUE_QUERY_RE.match(stripped) is not None:
+        return True
+    return _BUSINESS_SUMMARY_QUERY_RE.match(stripped) is not None
 
 
 def analyze(text: str) -> Evidence:
@@ -1092,6 +1163,31 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
     last_money_end: int | None = None
     seen_money = False
     bare_money_candidates: list[tuple[Decimal, str, int, int, str, str]] = []
+
+    half_dozen = _HALF_DOZEN_RE.search(text)
+    if half_dozen is not None:
+        half_val = Decimal(HALF_DOZEN_COUNT)
+        quantity = (half_val, str(HALF_DOZEN_COUNT))
+        evidence.single_pack_quantity = True
+        evidence.quantity_values.append(half_val)
+    else:
+        art_exact = _ARTICLE_EXACT_COUNT_RE.search(text)
+        if art_exact is not None:
+            art_before = text[max(0, art_exact.start() - 12) : art_exact.start()]
+            if re.search(r"\bper\s*$", art_before, re.IGNORECASE) is None:
+                mult = EXACT_COUNT_UNITS[art_exact.group("unit").lower()]
+                mult_val = Decimal(mult)
+                quantity = (mult_val, str(mult))
+                evidence.single_pack_quantity = True
+                evidence.quantity_values.append(mult_val)
+        if quantity is None:
+            art_cont = _ARTICLE_CONTAINER_OF_RE.search(text)
+            if art_cont is not None:
+                art_before = text[max(0, art_cont.start() - 12) : art_cont.start()]
+                if re.search(r"\bper\s*$", art_before, re.IGNORECASE) is None:
+                    quantity = (Decimal(1), "1")
+                    evidence.single_pack_quantity = True
+
     for match in NUMBER_RE.finditer(text):
         value = _parse_number(match.group(1))
         if value is None or not value.is_finite() or abs(value) > MAX_AMOUNT:
@@ -1134,6 +1230,20 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
             )
             continue
         if re.match(rf"\s+{_LETTER}", after) and abs(value) <= MAX_QUANTITY:
+            exact_after = _EXACT_COUNT_AFTER_RE.match(after)
+            if exact_after is not None:
+                mult = EXACT_COUNT_UNITS[exact_after.group("unit").lower()]
+                expanded = value * Decimal(mult)
+                if abs(expanded) <= MAX_QUANTITY:
+                    evidence.quantity_values.append(expanded)
+                    if value < 0:
+                        evidence.negative_quantity = True
+                    elif value == 0:
+                        evidence.zero_quantity = True
+                    if quantity is None:
+                        quantity = (expanded, str(to_json_number(expanded)))
+                        evidence.single_pack_quantity = value == 1
+                    continue
             evidence.quantity_values.append(value)
             if value < 0:
                 evidence.negative_quantity = True
@@ -1588,7 +1698,7 @@ def _extract_scope(text: str, evidence: Evidence) -> None:
         evidence.amount_scope = "total"
     elif (
         evidence.quantity is not None
-        and evidence.quantity == 1
+        and (evidence.quantity == 1 or evidence.single_pack_quantity)
         and evidence.money is not None
         and not evidence.vague_quantity
     ):
@@ -1615,23 +1725,41 @@ def _extract_trade(text: str, evidence: Evidence) -> None:
     )
     amharic_verb = _AMHARIC_TRADE_VERB_RE.search(item_text)
     if amharic_verb is not None:
-        item, vague_item = _item_from_body(item_text[: amharic_verb.start()])
+        item, unit, vague_item, is_container = _item_from_body_detail(
+            item_text[: amharic_verb.start()]
+        )
         if item is None and not vague_item:
-            item, vague_item = _item_from_body(item_text[amharic_verb.end() :])
+            item, unit, vague_item, is_container = _item_from_body_detail(
+                item_text[amharic_verb.end() :]
+            )
     elif evidence.speech == "purchase":
         cost_match = _PURCHASE_COST_OF_RE.search(item_text)
         if cost_match is not None:
-            item, vague_item = _item_from_body(cost_match.group("body"))
+            item, unit, vague_item, is_container = _item_from_body_detail(
+                cost_match.group("body")
+            )
         else:
-            item, vague_item = _item_after(item_text, verbs)
+            item, unit, vague_item, is_container = _item_after_detail(item_text, verbs)
     else:
         cash_match = _CASH_TRANSFER_FOR_RE.search(item_text)
         if cash_match is not None:
-            item, vague_item = _item_from_body(cash_match.group("body"))
+            item, unit, vague_item, is_container = _item_from_body_detail(
+                cash_match.group("body")
+            )
         else:
-            item, vague_item = _item_after(item_text, verbs)
+            item, unit, vague_item, is_container = _item_after_detail(item_text, verbs)
     evidence.item = item
+    evidence.unit = unit
     evidence.vague_item = vague_item or evidence.vague_item
+    if (
+        is_container
+        and item
+        and unit
+        and evidence.quantity is not None
+        and evidence.quantity > 0
+    ):
+        evidence.container_unit = unit
+        evidence.container_quantity = evidence.quantity
     if evidence.speech == "sale":
         evidence.customer = (
             _named_party(text, "to")
@@ -1978,30 +2106,40 @@ def _subject_customer(text: str) -> str | None:
 
 
 def _item_after(text: str, verbs: str) -> tuple[str | None, bool]:
-    item, _unit, vague = _item_after_with_unit(text, verbs)
+    item, _unit, vague, _is_container = _item_after_detail(text, verbs)
     return item, vague
 
 
 def _item_after_with_unit(text: str, verbs: str) -> tuple[str | None, str | None, bool]:
+    item, unit, vague, _is_container = _item_after_detail(text, verbs)
+    return item, unit, vague
+
+
+def _item_after_detail(text: str, verbs: str) -> tuple[str | None, str | None, bool, bool]:
     indirect = re.search(
         rf"\bsold\s+(?P<name>{_PARTY_TOKEN})\s+(?P<body>{NUMBER_EXPR}.*)$",
         text,
         re.IGNORECASE,
     )
     if indirect is not None and _clean_credit_subject(indirect.group("name")) is not None:
-        return _item_from_body_with_unit(indirect.group("body"))
+        return _item_from_body_detail(indirect.group("body"))
     match = re.search(rf"\b(?:{verbs})\s+(?P<body>.*)$", text, re.IGNORECASE)
     if match is None:
-        return None, None, False
-    return _item_from_body_with_unit(match.group("body"))
+        return None, None, False, False
+    return _item_from_body_detail(match.group("body"))
 
 
 def _item_from_body(body: str) -> tuple[str | None, bool]:
-    item, _unit, vague = _item_from_body_with_unit(body)
+    item, _unit, vague, _is_container = _item_from_body_detail(body)
     return item, vague
 
 
 def _item_from_body_with_unit(body: str) -> tuple[str | None, str | None, bool]:
+    item, unit, vague, _is_container = _item_from_body_detail(body)
+    return item, unit, vague
+
+
+def _item_from_body_detail(body: str) -> tuple[str | None, str | None, bool, bool]:
     body = re.split(r"(?:(?<!\d)[.,]|[.,](?!\d)|[!?;])", body, maxsplit=1)[0]
     for _ in range(3):
         stripped = _ITEM_FILLER_LEAD_RE.sub("", body.strip())
@@ -2019,44 +2157,56 @@ def _item_from_body_with_unit(body: str) -> tuple[str | None, str | None, bool]:
         body = mask_spans(body, date_spans)
     body = _clean_phrase(_SURFACE_DATE_RE.sub(" ", body))
     if not body:
-        return None, None, False
+        return None, None, False, False
     if (
         UNIT_CUE_RE.match(body) is not None
         or TOTAL_RE.match(body) is not None
         or CURRENCY_RE.match(body) is not None
     ):
-        return None, None, False
+        return None, None, False, False
     if body.lower() in VAGUE_ITEMS:
-        return None, None, True
+        return None, None, True, False
+    if _HALF_DOZEN_RE.fullmatch(body) is not None:
+        return None, "dozen", False, False
     lead = _LEAD_RE.match(body)
     if lead is None:
         if NUMBER_RE.fullmatch(body) is not None:
-            return None, None, False
+            return None, None, False, False
+        had_of = UNIT_OF_PREFIX_RE.match(body) is not None
         stripped_item, unit = strip_unit_from_item(body, after_quantity=False)
         if not stripped_item:
-            return None, unit, False
+            return None, unit, False, False
         if stripped_item.lower() in VAGUE_ITEMS:
-            return None, unit, True
-        return stripped_item, unit, False
+            return None, unit, True, False
+        is_container = bool(
+            unit in CONTAINER_UNITS and (had_of or unit in ETHIOPIC_CONTAINER_UNITS)
+        )
+        return stripped_item, unit, False, is_container
     rest = _clean_phrase(lead.group("rest"))
     rest = _strip_quantity_modifier(rest)
     if not rest:
-        return None, None, False
+        return None, None, False, False
+    had_of = UNIT_OF_PREFIX_RE.match(rest) is not None
     rest_item, unit = strip_unit_from_item(rest, after_quantity=True)
     if not rest_item:
-        return None, unit, False
+        return None, unit, False, False
     for _ in range(2):
         stripped = _ITEM_FILLER_LEAD_RE.sub("", rest_item)
         if stripped == rest_item:
             break
         rest_item = _clean_phrase(stripped)
+    had_of2 = UNIT_OF_PREFIX_RE.match(rest_item) is not None
     rest_item, unit2 = strip_unit_from_item(rest_item, after_quantity=False)
     effective_unit = unit or unit2
     if not rest_item:
-        return None, effective_unit, False
+        return None, effective_unit, False, False
     if rest_item.lower() in VAGUE_ITEMS:
-        return None, effective_unit, True
-    return rest_item, effective_unit, False
+        return None, effective_unit, True, False
+    is_container = bool(
+        effective_unit in CONTAINER_UNITS
+        and (had_of or had_of2 or effective_unit in ETHIOPIC_CONTAINER_UNITS)
+    )
+    return rest_item, effective_unit, False, is_container
 
 
 def _named_party(text: str, preposition: str) -> str | None:

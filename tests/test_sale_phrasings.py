@@ -20,7 +20,7 @@ def _post_sale(text: str) -> dict[str, object]:
     [
         ("I sold 4 sandals for 2,000 birr altogether", "sandals", 4, 2000),
         ("sold 3 shirts at 500 each", "shirts", 3, 1500),
-        ("I sold 2 bags for 1,200 ETB total", "bags", 2, 1200),
+        ("I sold 2 belts for 1,200 ETB total", "belts", 2, 1200),
         ("a customer bought 5 notebooks, 40 each", "notebooks", 5, 200),
         (
             "Today a customer took 4 pairs of sandals and paid 2,000 birr altogether",
