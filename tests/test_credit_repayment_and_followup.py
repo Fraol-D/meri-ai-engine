@@ -495,7 +495,6 @@ def test_credit_sale_without_customer_continuation_completes() -> None:
         ("Abebe paid me back 400 birr", "Abebe", 400, "ETB"),
         ("Abebe settled 400 of his debt", "Abebe", 400, "ETB"),
         ("Abebe repaid 400 birr", "Abebe", 400, "ETB"),
-        ("Abebe repaid me 400 USD", "Abebe", 400, "USD"),
         ("Abebe 400 ብር ከፈለኝ", "Abebe", 400, "ETB"),
         ("አበበ 400 ብር ከፈለኝ", "አበበ", 400, "ETB"),
         ("አበበ 400 ብር መለሰ", "አበበ", 400, "ETB"),
@@ -516,6 +515,32 @@ def test_debt_repayments_create_debt_payment_never_sale(
             "customer": expected_customer,
             "amount": expected_amount,
             "currency": expected_currency,
+        },
+    }
+
+
+def test_debt_repayment_foreign_currency_asks_rate_and_converts() -> None:
+    client = _client()
+    asked = _post(client, "Abebe repaid me 400 USD", context={"known_items": ["shirts"]})
+    assert asked["type"] == "clarification"
+    assert asked["missing_fields"] == ["exchange_rate"]
+    assert "400 USD" in str(asked["question"])
+
+    converted = _post(
+        client,
+        "Abebe repaid me 400 USD at 120 ETB/USD",
+        context={"known_items": ["shirts"]},
+    )
+    assert converted == {
+        "type": "create_event",
+        "event_type": "debt_payment",
+        "data": {
+            "customer": "Abebe",
+            "amount": 48000,
+            "currency": "ETB",
+            "original_amount": 400,
+            "original_currency": "USD",
+            "exchange_rate": 120,
         },
     }
 

@@ -34,16 +34,76 @@ _REQUIRED: dict[str, set[str]] = {
     "debt_payment": {"customer", "amount"},
 }
 _ALLOWED: dict[str, set[str]] = {
-    "sale": {"item", "quantity", "amount", "currency", "customer", "paid_amount", "date"},
-    "sale_return": {"item", "quantity", "amount", "currency", "customer", "unit", "date"},
-    "expense": {"description", "amount", "currency", "category", "date"},
-    "purchase": {"item", "quantity", "amount", "currency", "supplier", "date"},
+    "sale": {
+        "item",
+        "quantity",
+        "amount",
+        "currency",
+        "customer",
+        "paid_amount",
+        "date",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
+    "sale_return": {
+        "item",
+        "quantity",
+        "amount",
+        "currency",
+        "customer",
+        "unit",
+        "date",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
+    "expense": {
+        "description",
+        "amount",
+        "currency",
+        "category",
+        "date",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
+    "purchase": {
+        "item",
+        "quantity",
+        "amount",
+        "currency",
+        "supplier",
+        "date",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
     "inventory_adjustment": {"item", "quantity", "reason", "date"},
-    "customer_debt": {"customer", "amount", "direction", "currency", "date"},
-    "debt_payment": {"customer", "amount", "currency", "date", "note"},
+    "customer_debt": {
+        "customer",
+        "amount",
+        "direction",
+        "currency",
+        "date",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
+    "debt_payment": {
+        "customer",
+        "amount",
+        "currency",
+        "date",
+        "note",
+        "original_amount",
+        "original_currency",
+        "exchange_rate",
+    },
 }
 _INTERNAL_TERMS = (
     "amount_scope",
+    "exchange_rate",
     "owed_to_business",
     "owed_by_business",
     "create_event",
@@ -65,6 +125,9 @@ class EventData(BaseModel):
     quantity: int | float | None = None
     amount: int | float | None = None
     currency: str | None = None
+    original_amount: int | float | None = None
+    original_currency: str | None = None
+    exchange_rate: int | float | None = None
     customer: str | None = None
     unit: str | None = None
     paid_amount: int | float | None = None
@@ -88,6 +151,11 @@ def _validate_event_contract(event_type: str, data: EventData) -> None:
         data.currency == "BIRR" or re.fullmatch(r"[A-Z]{3}", data.currency) is None
     ):
         raise ValueError("currency must be an ISO code")
+    if data.original_currency is not None and (
+        data.original_currency == "BIRR"
+        or re.fullmatch(r"[A-Z]{3}", data.original_currency) is None
+    ):
+        raise ValueError("original_currency must be an ISO code")
     if data.date is not None:
         date.fromisoformat(data.date)
 
@@ -202,6 +270,14 @@ def _check_ranges(event_type: str, data: EventData) -> None:
         raise ValueError("amount must be finite and within allowed limits")
     if data.paid_amount is not None and not _is_finite_within(data.paid_amount, MAX_AMOUNT):
         raise ValueError("paid_amount must be finite and within allowed limits")
+    if data.original_amount is not None and (
+        not _is_finite_within(data.original_amount, MAX_AMOUNT) or data.original_amount <= 0
+    ):
+        raise ValueError("original_amount must be positive and within allowed limits")
+    if data.exchange_rate is not None and (
+        not _is_finite_within(data.exchange_rate, MAX_AMOUNT) or data.exchange_rate <= 0
+    ):
+        raise ValueError("exchange_rate must be positive and within allowed limits")
     if event_type in {"sale", "purchase", "sale_return"}:
         if not (data.item and data.item.strip()):
             raise ValueError(f"{event_type} item must not be empty")

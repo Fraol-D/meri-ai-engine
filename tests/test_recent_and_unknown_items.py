@@ -351,7 +351,7 @@ def test_d_all_new_item_confirmation_replies_record_without_reasking(reply_text:
         client,
         reply_text,
         context={
-            "original_text": "I sold 2 sokcs for 300 USD each",
+            "original_text": "I sold 2 sokcs for 300 ETB each",
             "previous_result": {
                 "type": "clarification",
                 "missing_fields": ["item"],
@@ -371,7 +371,7 @@ def test_d_all_new_item_confirmation_replies_record_without_reasking(reply_text:
             "item": "sokcs",
             "quantity": 2,
             "amount": 600,
-            "currency": "USD",
+            "currency": "ETB",
         },
     }
 

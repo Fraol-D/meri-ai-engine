@@ -14,6 +14,7 @@ from app.interpreter.normalization import (
     MAX_QUANTITY,
     ArithmeticSafetyError,
     apply_discount,
+    convert_foreign_amount,
     is_future_date,
     multiply_unit_price,
     normalize_currency,
@@ -23,11 +24,13 @@ from app.interpreter.normalization import (
 from app.interpreter.raw import Draft
 from app.interpreter.references import (
     ambiguous_reference_clarification,
+    ambiguous_stock_typo_clarification,
     extract_stock_query_item,
     find_reference_phrase,
     is_amharic_language,
     match_reference_candidates,
     rewrite_reference_in_text,
+    rewrite_stock_query_item,
     unknown_stock_query_clarification,
 )
 from app.interpreter.rules import (
@@ -46,6 +49,8 @@ from app.interpreter.units import (
     canonical_item_key,
     find_close_item_matches,
     find_exact_item_match,
+    find_stock_query_typo_matches,
+    find_strong_typo_matches,
     is_unit_word,
     normalize_known_items_total,
     resolve_amharic_item_alias,
@@ -378,11 +383,32 @@ def _finalize_query(
         normalized_total = normalize_known_items_total(known_items_total)
         clean_known = build_item_candidates(known_items, ())
         item_candidates = build_item_candidates(known_items, recent_items)
+        exact_match = find_exact_item_match(stock_item, item_candidates)
+        alias_match = resolve_amharic_item_alias(stock_item, item_candidates)
+        if item_candidates and exact_match is None and alias_match is None:
+            typo_matches = find_stock_query_typo_matches(
+                stock_item,
+                item_candidates,
+                max_matches=MAX_CLOSE_ITEM_MATCHES,
+            )
+            if len(typo_matches) == 1:
+                rewritten = rewrite_stock_query_item(cleaned_query, stock_item, typo_matches[0])
+                return QueryResult(type="query", query=rewritten)
+            if len(typo_matches) >= 2:
+                return ambiguous_stock_typo_clarification(
+                    stock_item,
+                    typo_matches,
+                    language=language,
+                )
         if (
             normalized_total is not None
-            and (not clean_known or normalized_total == 0)
-            and find_exact_item_match(stock_item, item_candidates) is None
-            and resolve_amharic_item_alias(stock_item, item_candidates) is None
+            and (
+                not clean_known
+                or normalized_total == 0
+                or len(clean_known) >= normalized_total
+            )
+            and exact_match is None
+            and alias_match is None
         ):
             return unknown_stock_query_clarification(stock_item, language=language)
 
@@ -472,7 +498,21 @@ def ground_unrecognized(draft: Draft, evidence: Evidence, text: str) -> Draft:
         discount_unclear=evidence.discount_unclear,
         is_credit=evidence.is_credit,
         owed_amount=evidence.owed_amount,
+        exchange_rate=evidence.exchange_rate,
+        exchange_rate_invalid=evidence.exchange_rate_invalid,
+        etb_equivalent=evidence.etb_equivalent,
+        etb_equivalent_is_unit=evidence.etb_equivalent_is_unit,
+        fx_foreign_currency=evidence.fx_foreign_currency,
     )
+    if (
+        grounded.exchange_rate is None
+        and not grounded.exchange_rate_invalid
+        and draft.exchange_rate is not None
+        and draft.exchange_rate.is_finite()
+        and draft.exchange_rate > 0
+        and draft.exchange_rate in evidence.numbers
+    ):
+        grounded.exchange_rate = draft.exchange_rate
     if evidence.paid_amount is not None:
         grounded.paid_amount = evidence.paid_amount
     elif evidence.is_credit:
@@ -775,12 +815,28 @@ def decide(
             question="What date should I use? Please give a specific date as YYYY-MM-DD.",
             missing_fields=["date"],
         )
+    fx_clarification = _apply_foreign_currency_conversion(draft, evidence, language=language)
+    if fx_clarification is not None:
+        return fx_clarification
     if (
-        draft.event_type in {"sale", "inventory_adjustment"}
+        draft.event_type in {"sale", "sale_return", "inventory_adjustment"}
         and draft.item
         and has_inventory_knowledge
         and not _is_confirmed_new_item(draft.item, confirmed_new_item)
         and find_exact_item_match(draft.item, item_candidates) is None
+    ):
+        return _unknown_item_clarification(draft.item, item_candidates)
+    if (
+        draft.event_type == "purchase"
+        and draft.item
+        and has_inventory_knowledge
+        and not _is_confirmed_new_item(draft.item, confirmed_new_item)
+        and find_exact_item_match(draft.item, item_candidates) is None
+        and find_strong_typo_matches(
+            draft.item,
+            item_candidates,
+            max_matches=MAX_CLOSE_ITEM_MATCHES,
+        )
     ):
         return _unknown_item_clarification(draft.item, item_candidates)
     return CreateEventResult(
@@ -1162,6 +1218,123 @@ def _reconcile_sale_payment(
     return None
 
 
+def _exchange_rate_clarification(
+    currency: str,
+    amount_label: str,
+    *,
+    invalid: bool,
+    amharic: bool,
+) -> ClarificationResult:
+    if amharic:
+        if invalid:
+            question = (
+                f"የምንዛሬ ተመኑ ከዜሮ በላይ መሆን አለበት። ለ{amount_label} {currency} "
+                f"በ1 {currency} ስንት ብር የምንዛሬ ተመን ልጠቀም (ወይም ጠቅላላውን በብር ያስገቡ)?"
+            )
+        else:
+            question = (
+                f"መዝገብዎ በብር (ETB) ነው፤ ቀጥታ የምንዛሬ ተመን የለኝም። "
+                f"ለ{amount_label} {currency} በ1 {currency} ስንት ብር የምንዛሬ ተመን ልጠቀም "
+                "(ወይም ጠቅላላውን በብር ያስገቡ)?"
+            )
+    else:
+        if invalid:
+            question = (
+                f"Exchange rate must be greater than zero. What ETB exchange rate per 1 {currency} "
+                f"should I use for {amount_label} {currency} (or enter the total in ETB)?"
+            )
+        else:
+            question = (
+                "Your records are in ETB and I don't have live exchange rates. "
+                f"What ETB exchange rate per 1 {currency} should I use for "
+                f"{amount_label} {currency} (or enter the total in ETB)?"
+            )
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["exchange_rate"],
+    )
+
+
+def _apply_foreign_currency_conversion(
+    draft: Draft,
+    evidence: Evidence,
+    *,
+    language: str = "en",
+) -> ClarificationResult | None:
+    """Convert non-ETB amounts to ETB using user-supplied FX rate or ETB equivalent."""
+    if draft.event_type not in {
+        "sale",
+        "sale_return",
+        "purchase",
+        "expense",
+        "customer_debt",
+        "debt_payment",
+    }:
+        return None
+    if draft.amount is None or draft.amount <= 0:
+        return None
+    cur = (draft.currency or "ETB").upper()
+    if cur == "ETB":
+        return None
+
+    foreign_amount = draft.amount
+    amt_label = str(to_json_number(foreign_amount))
+    amharic = is_amharic_language(language) or (_ETHIOPIC_RE.search(evidence.original) is not None)
+
+    if draft.fx_foreign_currency and draft.fx_foreign_currency != cur:
+        return _exchange_rate_clarification(cur, amt_label, invalid=False, amharic=amharic)
+
+    if draft.exchange_rate_invalid:
+        return _exchange_rate_clarification(cur, amt_label, invalid=True, amharic=amharic)
+
+    if draft.exchange_rate is not None:
+        if draft.exchange_rate <= 0:
+            return _exchange_rate_clarification(cur, amt_label, invalid=True, amharic=amharic)
+        try:
+            converted = convert_foreign_amount(foreign_amount, draft.exchange_rate)
+        except ArithmeticSafetyError:
+            return _exchange_rate_clarification(cur, amt_label, invalid=True, amharic=amharic)
+        draft.original_amount = foreign_amount
+        draft.original_currency = cur
+        draft.amount = converted
+        draft.currency = "ETB"
+        if draft.event_type == "sale" and draft.paid_amount is not None and draft.paid_amount > 0:
+            try:
+                converted_paid = convert_foreign_amount(draft.paid_amount, draft.exchange_rate)
+                draft.paid_amount = min(converted_paid, converted)
+            except ArithmeticSafetyError:
+                pass
+        return None
+
+    if draft.etb_equivalent is not None:
+        if (
+            not draft.etb_equivalent.is_finite()
+            or draft.etb_equivalent <= 0
+            or draft.etb_equivalent > MAX_AMOUNT
+        ):
+            return _exchange_rate_clarification(cur, amt_label, invalid=True, amharic=amharic)
+        etb_total = draft.etb_equivalent
+        if (
+            draft.etb_equivalent_is_unit
+            and draft.amount_scope == "unit"
+            and draft.quantity is not None
+            and draft.quantity > 0
+        ):
+            try:
+                etb_total = multiply_unit_price(draft.quantity, draft.etb_equivalent)
+            except ArithmeticSafetyError:
+                return _exchange_rate_clarification(cur, amt_label, invalid=True, amharic=amharic)
+        draft.original_amount = foreign_amount
+        draft.original_currency = cur
+        draft.amount = etb_total
+        draft.currency = "ETB"
+        draft.exchange_rate = None
+        return None
+
+    return _exchange_rate_clarification(cur, amt_label, invalid=False, amharic=amharic)
+
+
 def _public_data(draft: Draft) -> dict[str, object]:
     event = draft.event_type
     data: dict[str, object] = {}
@@ -1201,6 +1374,12 @@ def _public_data(draft: Draft) -> dict[str, object]:
         data["supplier"] = draft.supplier
     if event in {"sale", "purchase", "sale_return", "expense", "customer_debt", "debt_payment"}:
         data["currency"] = draft.currency or "ETB"
+        if draft.original_amount is not None:
+            data["original_amount"] = to_json_number(draft.original_amount)
+        if draft.original_currency:
+            data["original_currency"] = draft.original_currency
+        if draft.exchange_rate is not None:
+            data["exchange_rate"] = to_json_number(draft.exchange_rate)
     if draft.date:
         data["date"] = draft.date
     return {key: value for key, value in data.items() if value is not None}
@@ -1501,6 +1680,13 @@ def _sanitize_draft_numbers(draft: Draft) -> None:
         or draft.owed_amount > MAX_AMOUNT
     ):
         draft.owed_amount = None
+    if draft.exchange_rate is not None and (
+        not draft.exchange_rate.is_finite()
+        or draft.exchange_rate <= 0
+        or draft.exchange_rate > MAX_AMOUNT
+    ):
+        draft.exchange_rate_invalid = True
+        draft.exchange_rate = None
 
 
 def _direction(value: str | None, text: str) -> str | None:
@@ -1563,5 +1749,27 @@ def _currency_in_text(code: str, text: str) -> bool:
         return (
             re.search(r"\b(birr|br|etb|ethiopian\s+birr)\b", text, re.IGNORECASE) is not None
             or "ብር" in text
+        )
+    if code == "USD":
+        return (
+            "$" in text
+            or "ዶላር" in text
+            or re.search(r"\b(?:usd|us\s+dollars?|dollars?)\b", text, re.IGNORECASE) is not None
+        )
+    if code == "EUR":
+        return (
+            "€" in text
+            or "ዩሮ" in text
+            or re.search(r"\b(?:eur|euros?)\b", text, re.IGNORECASE) is not None
+        )
+    if code == "GBP":
+        return (
+            "£" in text
+            or "ፓውንድ" in text
+            or re.search(r"\b(?:gbp|pounds?)\b", text, re.IGNORECASE) is not None
+        )
+    if code == "KES":
+        return (
+            re.search(r"\b(?:kes|kenyan\s+shillings?)\b", text, re.IGNORECASE) is not None
         )
     return code.lower() in text.lower()

@@ -20,6 +20,10 @@ from app.interpreter.normalization import (
 )
 from app.interpreter.numbers import UNSIGNED_NUMBER_EXPR
 from app.interpreter.rules import (
+    _FX_EQUATION_RE,
+    _FX_PAREN_ETB_RE,
+    _FX_PER_RE,
+    _FX_RATE_KEYWORD_RE,
     _OMITTED_DATE_RE,
     _YESTERDAY_DATE_RE,
     CURRENCY_RE,
@@ -37,10 +41,12 @@ from app.schemas.responses import ClarificationResult
 
 _NUMBER = UNSIGNED_NUMBER_EXPR
 _CURRENCY = (
-    r"ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|ብር"
+    r"ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|"
+    r"euros?|eur|pounds?|gbp|kenyan\s+shillings?|kes|ብር|ዶላር|ዩሮ|ፓውንድ"
 )
 _SCOPE = (
-    r"each(?:\s+one)?|apiece|a\s+piece|per\s+\w+|"
+    r"each(?:\s+one)?|apiece|a\s+piece|"
+    r"per\s+(?!dollar\b|dollars\b|usd\b|euro\b|euros\b|eur\b|pound\b|pounds\b|gbp\b|kes\b|shilling\b|shillings\b)\w+|"
     r"in\s+total|all\s+together|altogether|for\s+all(?:\s+of\s+them)?|"
     r"for\s+both(?:\s+of\s+them)?|total|"
     r"እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ"
@@ -214,6 +220,7 @@ class _Change:
     date: str | None = None
     relative_phrase: str | None = None
     clear_date: bool = False
+    fx_phrase: str | None = None
     utterance: str | None = None
 
     def any(self) -> bool:
@@ -225,6 +232,7 @@ class _Change:
                 self.date,
                 self.relative_phrase,
                 self.clear_date,
+                self.fx_phrase,
                 self.utterance,
             )
         )
@@ -259,6 +267,7 @@ class _Change:
             date=date,
             relative_phrase=relative,
             clear_date=clear_date,
+            fx_phrase=newer.fx_phrase if newer.fx_phrase is not None else self.fx_phrase,
             utterance=newer.utterance if newer.utterance is not None else self.utterance,
         )
 
@@ -521,12 +530,32 @@ def _ambiguous_number_value(sentence: str) -> str | None:
     return formatted
 
 
+def _extract_fx_phrase(piece: str) -> str | None:
+    for pattern in (_FX_EQUATION_RE, _FX_PER_RE, _FX_RATE_KEYWORD_RE, _FX_PAREN_ETB_RE):
+        match = pattern.search(piece)
+        if match is not None:
+            cleaned = match.group(0).strip(" \t\r\n,;")
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _strip_fx_phrases(text: str) -> str:
+    cleaned = text
+    for pattern in (_FX_EQUATION_RE, _FX_PER_RE, _FX_RATE_KEYWORD_RE, _FX_PAREN_ETB_RE):
+        cleaned = pattern.sub(" ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" \t\r\n.,!?")
+
+
 def _parse_clause(sentence: str) -> _Change | None:
     piece = _strip_cues(sentence)
     if _is_empty_rejection(piece):
         return None
     change = _Change()
     found = False
+    fx_phrase = _extract_fx_phrase(piece)
+    if fx_phrase is not None:
+        change.fx_phrase = fx_phrase
     quantity = _QUANTITY_IS.search(piece)
     if quantity is not None:
         value = _parse_number(quantity.group("number"))
@@ -556,7 +585,14 @@ def _parse_clause(sentence: str) -> _Change | None:
         found = True
     if found:
         return change
-    return _parse_restatement(piece)
+    restated = _parse_restatement(piece)
+    if restated is not None:
+        if fx_phrase is not None and restated.fx_phrase is None:
+            restated.fx_phrase = fx_phrase
+        return restated
+    if fx_phrase is not None:
+        return change
+    return None
 
 
 def _read_money(change: _Change, match: re.Match[str], *, price_scope: bool) -> bool:
@@ -676,6 +712,8 @@ def _rewrite(base: str, change: _Change) -> str | None:
         text = _splice(base, evidence, change)
     if change.date or change.relative_phrase or change.clear_date:
         text = _apply_date(text, change)
+    if change.fx_phrase:
+        text = f"{_strip_fx_phrases(text)} {change.fx_phrase}"
     return _period(text)
 
 

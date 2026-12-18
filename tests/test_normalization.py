@@ -43,9 +43,19 @@ def test_missing_currency_defaults_to_etb() -> None:
 
 
 def test_other_currency_is_preserved() -> None:
-    payload = _dump("I sold five shirts for 10 USD total.")
-    assert payload["data"]["currency"] == "USD"
-    assert payload["data"]["amount"] == 10
+    # Foreign currency without an exchange rate asks for a rate instead of fabricating one.
+    asked = _dump("I sold five shirts for 10 USD total.")
+    assert asked["type"] == "clarification"
+    assert asked["missing_fields"] == ["exchange_rate"]
+    assert "10 USD" in asked["question"]
+
+    # With an explicit rate, converts to ETB while preserving original currency metadata.
+    converted = _dump("I sold five shirts for 10 USD total at 120 birr per dollar.")
+    assert converted["data"]["currency"] == "ETB"
+    assert converted["data"]["amount"] == 1200
+    assert converted["data"]["original_currency"] == "USD"
+    assert converted["data"]["original_amount"] == 10
+    assert converted["data"]["exchange_rate"] == 120
 
 
 def test_unit_price_multiplication_uses_exact_decimals() -> None:
