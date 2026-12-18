@@ -53,7 +53,9 @@ from app.interpreter.units import (
     find_strong_typo_matches,
     is_unit_word,
     normalize_known_items_total,
+    plural_container_unit,
     resolve_amharic_item_alias,
+    singular_container_unit,
     strip_unit_from_item,
     text_candidate_matches,
 )
@@ -354,6 +356,105 @@ def unsupported_profit_clarification() -> ClarificationResult:
     )
 
 
+QUERY_PERIOD_OPTIONS: list[str] = ["Today", "This week", "This month", "All time"]
+
+_QUERY_HAS_PERIOD_RE = re.compile(
+    r"\b(?:"
+    r"today|tonight|yesterday|tomorrow|"
+    r"(?:this|the|last|next|past)\s+(?:week|month|year|day|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"(?:this\s+(?:morning|afternoon|evening)|last\s+night|earlier\s+today)|"
+    r"(?:last|past|next|in)\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)|"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:days?|weeks?|months?|years?)\s+ago|"
+    r"all[\s-]+time|overall|so\s+far|ever|lifetime|"
+    r"(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)|"
+    r"(?:january|february|march|april|june|july|august|september|october|november|december)"
+    r")\b"
+    r"|(?<!\d)\d{4}[-/]\d{1,2}[-/]\d{1,2}(?!\d)"
+    r"|(?<!\d)\d{1,2}/\d{1,2}/\d{2,4}(?!\d)"
+    r"|(?<![\u1200-\u137F])(?:ዛሬ|ትናንትና|ትላንትና|ትናንት|ትላንት|ነገ|"
+    r"ይህ\s+(?:ሳምንት|ወር|ዓመት)|ባለፈው\s+(?:ሳምንት|ወር|ዓመት)|"
+    r"የሚቀጥለው\s+(?:ሳምንት|ወር|ዓመት)|ሁልጊዜ)(?![\u1200-\u137F])",
+    re.IGNORECASE,
+)
+_POINT_IN_TIME_QUERY_RE = re.compile(
+    r"\b(?:inventory|stock|worth|valuation|"
+    r"owe|owes|owed|debt|debts|credit|tab|balance|balances|"
+    r"left|remaining|in\s+stock|available)\b",
+    re.IGNORECASE,
+)
+_QUERY_TOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("summary", re.compile(r"\b(?:summary|overview|report)\b", re.IGNORECASE)),
+    ("spending", re.compile(r"\b(?:spending|expenses?|spent|spend)\b", re.IGNORECASE)),
+    ("purchases", re.compile(r"\b(?:purchases?|purchased|bought|buy|buying)\b", re.IGNORECASE)),
+    ("sales", re.compile(r"\b(?:sales?|sold|sell|selling|revenue)\b", re.IGNORECASE)),
+)
+_QUERY_PERIOD_QUESTIONS: dict[str, str] = {
+    "spending": "Which time period would you like to check for your spending?",
+    "sales": "Which time period would you like to check for your sales?",
+    "purchases": "Which time period would you like to check for your purchases?",
+    "summary": "Which time period would you like to check for your summary?",
+}
+
+
+def _timeless_query_period_clarification(query: str) -> ClarificationResult | None:
+    """Return a period clarification when a period-scoped summary/total query omits a period."""
+    if _POINT_IN_TIME_QUERY_RE.search(query) is not None:
+        return None
+    topic: str | None = None
+    for name, pattern in _QUERY_TOPIC_PATTERNS:
+        if pattern.search(query) is not None:
+            topic = name
+            break
+    if topic is None:
+        return None
+    if _QUERY_HAS_PERIOD_RE.search(query) is not None:
+        return None
+    if normalization.scan_concrete_dates(query).spans:
+        return None
+    question = _QUERY_PERIOD_QUESTIONS.get(
+        topic,
+        "Which time period would you like to check?",
+    )
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["period"],
+        options=list(QUERY_PERIOD_OPTIONS),
+    )
+
+
+def container_unit_clarification(
+    item: str,
+    container_unit: str,
+    container_qty: Decimal,
+) -> ClarificationResult:
+    qty_str = str(to_json_number(container_qty))
+    sing_unit = singular_container_unit(container_unit)
+    plur_unit = plural_container_unit(container_unit)
+    if container_qty == 1:
+        question = (
+            f"How many units of {item} are in 1 {sing_unit}? "
+            f"Reply with the count per {sing_unit}, total units, "
+            f"or 'Record as 1' to record 1 {sing_unit}."
+        )
+    else:
+        question = (
+            f"How many units of {item} are in each {sing_unit}? "
+            f"Reply with the count per {sing_unit}, total units, "
+            f"or 'Record as {qty_str}' to record {qty_str} {plur_unit}."
+        )
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["quantity"],
+        options=[f"Record as {qty_str}"],
+    )
+
+
 def _finalize_query(
     text: str,
     *,
@@ -411,6 +512,10 @@ def _finalize_query(
             and alias_match is None
         ):
             return unknown_stock_query_clarification(stock_item, language=language)
+
+    period_clarification = _timeless_query_period_clarification(cleaned_query)
+    if period_clarification is not None:
+        return period_clarification
 
     return QueryResult(type="query", query=cleaned_query)
 
@@ -781,6 +886,19 @@ def decide(
                 normalized_total is None or normalized_total <= 1
             ):
                 draft.item = item_candidates[0]
+
+    if (
+        evidence.container_unit is not None
+        and evidence.container_quantity is not None
+        and evidence.container_quantity > 0
+        and draft.item
+        and draft.event_type in {"sale", "purchase", "sale_return", "inventory_adjustment"}
+    ):
+        return container_unit_clarification(
+            draft.item,
+            evidence.container_unit,
+            evidence.container_quantity,
+        )
 
     _apply_unit_total(draft)
     _apply_discount(draft, evidence)

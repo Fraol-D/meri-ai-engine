@@ -162,9 +162,7 @@ def test_bug10_conversation_replay_stock_in_and_pair_sale() -> None:
     [
         ("I sold 5 pairs of shoes for 6000 each", "sale", "shoes", 5, 30000),
         ("I bought 3 kg of sugar for 300 birr total", "purchase", "sugar", 3, 300),
-        ("I bought 2 boxes of nails for 500 birr total", "purchase", "nails", 2, 500),
         ("I sold 4 liters of oil for 200 birr each", "sale", "oil", 4, 800),
-        ("I bought 6 packets of tea for 120 birr total", "purchase", "tea", 6, 120),
     ],
 )
 def test_bug10_explicit_unit_of_item_strips_unit(
@@ -178,6 +176,50 @@ def test_bug10_explicit_unit_of_item_strips_unit(
     assert result == {
         "type": "create_event",
         "event_type": expected_event,
+        "data": {
+            "item": expected_item,
+            "quantity": expected_qty,
+            "amount": expected_amount,
+            "currency": "ETB",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_item", "expected_qty", "expected_amount"),
+    [
+        ("I bought 2 boxes of nails for 500 birr total", "nails", 2, 500),
+        ("I bought 6 packets of tea for 120 birr total", "tea", 6, 120),
+    ],
+)
+def test_bug10_explicit_container_unit_of_item_strips_unit_and_clarifies(
+    text: str,
+    expected_item: str,
+    expected_qty: int,
+    expected_amount: int,
+) -> None:
+    from app.interpreter.continuation import Continuation
+
+    result = interpret_text(text, "en").model_dump(mode="json", exclude_none=True)
+    assert result["type"] == "clarification"
+    assert result["missing_fields"] == ["quantity"]
+    assert result["options"] == [f"Record as {expected_qty}"]
+    assert f"units of {expected_item}" in str(result["question"]).lower()
+    assert f"boxes of {expected_item}" not in str(result["question"]).lower()
+    assert f"packets of {expected_item}" not in str(result["question"]).lower()
+
+    resolved = interpret_text(
+        f"Record as {expected_qty}",
+        "en",
+        continuation=Continuation(
+            original_text=text,
+            missing_fields=("quantity",),
+            question=str(result["question"]),
+        ),
+    ).model_dump(mode="json", exclude_none=True)
+    assert resolved == {
+        "type": "create_event",
+        "event_type": "purchase",
         "data": {
             "item": expected_item,
             "quantity": expected_qty,
