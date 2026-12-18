@@ -14,8 +14,10 @@ from app.interpreter.corrections import replacement_clarification
 from app.interpreter.followup import try_followup_correction
 from app.interpreter.multi_item import multi_item_cancel_clarification
 from app.interpreter.raw import Draft
-from app.interpreter.rules import analyze, draft_from_evidence
+from app.interpreter.rules import analyze, bulk_delete_event_types, draft_from_evidence
 from app.interpreter.validation import (
+    bulk_delete_cancelled_clarification,
+    bulk_delete_confirmation_clarification,
     busy_clarification,
     chitchat_clarification,
     compound_request_clarification,
@@ -27,7 +29,7 @@ from app.interpreter.validation import (
 from app.llm.errors import ProviderBadResponse, ProviderBusy, ProviderUnavailable
 from app.llm.provider import LLMProvider
 from app.schemas.requests import RecentEvent
-from app.schemas.responses import InterpretationResult
+from app.schemas.responses import BulkDeleteResult, InterpretationResult
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +129,17 @@ def interpret_text(
             return followup
 
     resolved = resolve_utterance(text, continuation)
+    if resolved.bulk_delete_action == "confirm":
+        scope = resolved.bulk_delete_scope or "all"
+        return BulkDeleteResult(
+            scope=scope,
+            event_types=bulk_delete_event_types(scope),
+            confirmed=True,
+        )
+    if resolved.bulk_delete_action == "cancel":
+        return bulk_delete_cancelled_clarification()
+    if resolved.bulk_delete_action == "reask":
+        return bulk_delete_confirmation_clarification(resolved.bulk_delete_scope or "all")
     if resolved.cancelled_multi_item:
         return multi_item_cancel_clarification(language=language)
     if resolved.unrelated_message:
@@ -143,6 +156,8 @@ def interpret_text(
         return compound_request_clarification()
     if evidence.speech == "unsupported_profit":
         return unsupported_profit_clarification()
+    if evidence.speech == "bulk_delete":
+        return bulk_delete_confirmation_clarification(evidence.bulk_delete_scope or "all")
     draft: Draft
     if evidence.speech == "unknown":
         if provider is None:

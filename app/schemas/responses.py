@@ -238,8 +238,24 @@ class ClarificationResult(BaseModel):
         return self
 
 
+class BulkDeleteResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["bulk_delete"] = "bulk_delete"
+    scope: Literal[
+        "all",
+        "sale",
+        "expense",
+        "purchase",
+        "customer_debt",
+        "inventory_adjustment",
+    ] = "all"
+    event_types: list[str] | None = None
+    confirmed: Literal[True] = True
+
+
 InterpretationResult = Annotated[
-    CreateEventResult | UpdateEventResult | QueryResult | ClarificationResult,
+    CreateEventResult | UpdateEventResult | QueryResult | ClarificationResult | BulkDeleteResult,
     Field(discriminator="type"),
 ]
 
