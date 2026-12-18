@@ -472,6 +472,35 @@ def extract_stock_query_item(text: str) -> str | None:
     return None
 
 
+def rewrite_stock_query_item(query: str, old_item: str, new_item: str) -> str:
+    """Replace the extracted stock-query item name with a canonical candidate."""
+    pattern = re.compile(rf"(?<!\w){re.escape(old_item)}(?!\w)", re.IGNORECASE)
+    if pattern.search(query) is not None:
+        return pattern.sub(lambda _m: new_item, query, count=1)
+    return query
+
+
+def ambiguous_stock_typo_clarification(
+    item: str,
+    matches: Sequence[str],
+    language: str = "en",
+) -> ClarificationResult:
+    """Ask which stock item the user meant for a stock query (NO 'New item' option)."""
+    options = list(matches)
+    if is_amharic_language(language):
+        choices = _format_or_list(options, conjunction="ወይም")
+        question = f'"{item}" በክምችትዎ ውስጥ አልተገኘም። {choices} ነው ያሉት?'
+    else:
+        choices = _format_or_list(options, conjunction="or")
+        question = f'I don\'t see "{item}" in your stock. Did you mean {choices}?'
+    return ClarificationResult(
+        type="clarification",
+        question=question,
+        missing_fields=["item"],
+        options=options,
+    )
+
+
 def unknown_stock_query_clarification(item: str, language: str = "en") -> ClarificationResult:
     """Inform the user that the queried item has never been added to stock."""
     if is_amharic_language(language):

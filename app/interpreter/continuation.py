@@ -21,12 +21,22 @@ from app.interpreter.normalization import (
     scan_concrete_dates,
     strip_concrete_dates,
 )
-from app.interpreter.references import find_reference_phrase, rewrite_reference_in_text
+from app.interpreter.references import (
+    extract_stock_query_item,
+    find_reference_phrase,
+    rewrite_reference_in_text,
+)
 from app.interpreter.rules import (
+    _ETB_CUR_EXPR,
+    _FX_EQUATION_RE,
+    _FX_PAREN_ETB_RE,
+    _FX_PER_RE,
+    _FX_RATE_KEYWORD_RE,
     _INVENTORY_VALUE_QUERY_RE,
     _OMITTED_DATE_RE,
     _YESTERDAY_DATE_RE,
     FUTURE_RELATIVE_DATE_RE,
+    NUMBER_EXPR,
     NUMBER_RE,
     RELATIVE_DATE_RE,
     TOTAL_RE,
@@ -75,7 +85,8 @@ _SCOPE_ANSWER_RE = re.compile(
 _SCOPE_QUESTION_PARTS_RE = re.compile(
     r"^\s*Is\s+"
     r"(?P<price>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?"
-    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|ብር))?)"
+    r"(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|"
+    r"euros?|eur|pounds?|gbp|kenyan\s+shillings?|kes|ብር|ዶላር|ዩሮ|ፓውንድ))?)"
     r"\s+the\s+total(?:\s+refund)?\s+for\s+all\s+"
     r"(?P<qty>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|[A-Za-z\u1200-\u137F]+)\s+"
     r"(?P<item>.+?),\s+or\s+(?P=price)\s+per\s+",
@@ -132,6 +143,27 @@ _CONFIRM_NEW_ITEM_RE = re.compile(
 _UNKNOWN_ITEM_QUESTION_RES = (
     re.compile(r'I don\'t see "(?P<item>[^"]+)" in your stock', re.IGNORECASE),
     re.compile(r'^"(?P<item>[^"]+)" is not in your stock yet', re.IGNORECASE),
+    re.compile(r'^"(?P<item>[^"]+)" በክምችትዎ ውስጥ አልተገኘም'),
+)
+_FX_QUESTION_AMOUNT_RE = re.compile(
+    r"(?:should\s+I\s+use\s+for\s+|ለ)(?P<amt>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"\s+(?P<cur>[A-Z]{3})\b",
+)
+_FX_REPLY_ETB_TOTAL_RE = re.compile(
+    r"^(?:(?:it(?:'s|\s+(?:is|was))|that(?:'s|\s+(?:is|was))|"
+    r"(?:the\s+)?total(?:\s+(?:is|was))?|about|around|equals?|=)\s+)*"
+    rf"(?P<num>{NUMBER_EXPR})\s*{_ETB_CUR_EXPR}"
+    r"(?:\s+(?:total|in\s+total|ጠቅላላ|በጠቅላላ))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_FX_REPLY_BARE_RATE_RE = re.compile(
+    r"^(?:(?:it(?:'s|\s+(?:is|was))|that(?:'s|\s+(?:is|was))|at|use|@)\s+)*"
+    rf"(?P<num>{NUMBER_EXPR})\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_FX_REPLY_CUE_PREFIX_RE = re.compile(
+    r"^(?:(?:actually|sorry|no+|nope|i\s+meant?|make\s+it|use)\s*[,:\-]*\s*)+",
+    re.IGNORECASE,
 )
 _TOTAL_CUES = {
     "total",
@@ -307,6 +339,15 @@ def _compose(
 
     original = _apply_scope_question_context(original, answer, missing_set, question)
 
+    if "exchange_rate" in missing_set and len(_split_answer_parts(answer)) == 1:
+        fx_direct = _handle_exchange_rate_clarification_answer(
+            original,
+            answer,
+            question=question,
+        )
+        if fx_direct is not None:
+            return fx_direct
+
     # Peel a correction before a price answer is glued onto the original.
     # Otherwise "price is 2000" becomes another number beside the old price.
     head, clauses = partition_corrections(answer)
@@ -364,6 +405,14 @@ def _compose_single(
     question: str | None = None,
 ) -> _ComposeResult:
     names = {field.strip().lower() for field in missing if field.strip()}
+    if "exchange_rate" in names:
+        fx_reply = _handle_exchange_rate_clarification_answer(
+            original,
+            answer,
+            question=question,
+        )
+        if fx_reply is not None:
+            return fx_reply
     if "item" in names:
         item_reply = _handle_item_clarification_answer(original, answer, question=question)
         if item_reply is not None:
@@ -760,7 +809,9 @@ def _ensure_cue(original: str, cue: str) -> str:
     if cue == "total":
         base = re.sub(
             r"\s*\b(?:each(?:\s+one)?|apiece|a\s+piece\b(?!\s+of\b)|unit\s+price|"
-            r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)[A-Za-z]+)\b",
+            r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b|"
+            r"dollar\b|dollars\b|usd\b|euro\b|euros\b|eur\b|pound\b|pounds\b|gbp\b|"
+            r"kes\b|shilling\b|shillings\b|kenyan\b)[A-Za-z]+)\b",
             "",
             base,
             flags=re.IGNORECASE,
@@ -961,6 +1012,95 @@ def _strip_all_dates(text: str) -> str:
     return cleaned
 
 
+def _strip_inline_fx(text: str) -> str:
+    cleaned = text
+    for pattern in (_FX_EQUATION_RE, _FX_PER_RE, _FX_RATE_KEYWORD_RE, _FX_PAREN_ETB_RE):
+        cleaned = pattern.sub(" ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" \t\r\n.,!?")
+
+
+def _apply_fx_question_scope_context(original: str, question: str | None) -> str:
+    if not question:
+        return original
+    q_match = _FX_QUESTION_AMOUNT_RE.search(question)
+    if q_match is None:
+        return original
+    q_amt = _parse_number(q_match.group("amt"))
+    if q_amt is None or q_amt <= 0:
+        return original
+    orig_ev = analyze(original)
+    if (
+        orig_ev.amount_scope == "ambiguous"
+        and orig_ev.quantity is not None
+        and orig_ev.quantity > 0
+        and orig_ev.money is not None
+        and orig_ev.money > 0
+    ):
+        if q_amt == orig_ev.money:
+            return _ensure_cue(original, "total")
+        if q_amt == orig_ev.money * orig_ev.quantity:
+            return _ensure_cue(original, "each")
+    return original
+
+
+def _handle_exchange_rate_clarification_answer(
+    original: str,
+    answer: str,
+    *,
+    question: str | None = None,
+) -> _ComposeResult | None:
+    cleaned = _strip_polite_prefix(answer)
+    cleaned = _FX_REPLY_CUE_PREFIX_RE.sub("", cleaned).strip()
+    if not cleaned:
+        return None
+
+    base = _strip_inline_fx(_apply_fx_question_scope_context(original, question))
+    if not base:
+        return None
+
+    eq_m = _FX_EQUATION_RE.fullmatch(cleaned.rstrip(".!? "))
+    if eq_m is not None:
+        raw_rate = (eq_m.group("rate1") or eq_m.group("rate2") or "").strip()
+        raw_fcur = (
+            eq_m.group("fcur1")
+            or eq_m.group("fcur2")
+            or eq_m.group("fcur3")
+            or eq_m.group("fcur4")
+        )
+        if raw_fcur:
+            return _ComposeResult(f"{base} (1 {raw_fcur.strip()} = {raw_rate} ETB).")
+        return _ComposeResult(f"{base} (exchange rate {raw_rate}).")
+
+    per_m = _FX_PER_RE.fullmatch(cleaned.rstrip(".!? "))
+    if per_m is not None:
+        raw_rate = per_m.group("rate").strip()
+        raw_fcur = per_m.group("fcur").strip()
+        return _ComposeResult(f"{base} ({raw_rate} ETB/{raw_fcur}).")
+
+    kw_m = _FX_RATE_KEYWORD_RE.fullmatch(cleaned.rstrip(".!? "))
+    if kw_m is not None:
+        raw_rate = kw_m.group("rate").strip()
+        raw_fcur = kw_m.group("fcur")
+        if raw_fcur:
+            return _ComposeResult(f"{base} ({raw_rate} ETB/{raw_fcur.strip()}).")
+        return _ComposeResult(f"{base} (exchange rate {raw_rate}).")
+
+    etb_m = _FX_REPLY_ETB_TOTAL_RE.match(cleaned)
+    if etb_m is not None:
+        raw_num = etb_m.group("num").strip()
+        val = _parse_number(raw_num)
+        if val is None or val <= 0:
+            return _ComposeResult(f"{base} (exchange rate {raw_num}).")
+        return _ComposeResult(f"{base} ({raw_num} ETB).")
+
+    bare_m = _FX_REPLY_BARE_RATE_RE.match(cleaned)
+    if bare_m is not None:
+        raw_num = bare_m.group("num").strip()
+        return _ComposeResult(f"{base} (exchange rate {raw_num}).")
+
+    return None
+
+
 def _handle_date_clarification_answer(original: str, answer: str) -> _ComposeResult | None:
     cleaned = _strip_polite_prefix(answer)
     cleaned = _DATE_ANSWER_PREFIX_RE.sub("", cleaned).strip(" \t\r\n.,!?")
@@ -1024,7 +1164,8 @@ def _handle_item_clarification_answer(
 
     orig_ev = analyze(original)
     question_item = _extract_unknown_item_from_question(question)
-    original_item = orig_ev.item or question_item
+    stock_query_item = extract_stock_query_item(original) if is_query(original) else None
+    original_item = orig_ev.item or question_item or stock_query_item
     is_truncated = bool(original_item and _is_truncated_in_text(original_item, original))
 
     new_item_match = _NEW_ITEM_PREFIX_RE.match(raw)
@@ -1043,10 +1184,15 @@ def _handle_item_clarification_answer(
     if not original_item or (
         orig_ev.speech not in {"sale", "purchase", "sale_return", "inventory_adjustment"}
         and question_item is None
+        and stock_query_item is None
     ):
         return None
 
-    if not is_truncated and _CONFIRM_NEW_ITEM_RE.match(raw) is not None:
+    if (
+        stock_query_item is None
+        and not is_truncated
+        and _CONFIRM_NEW_ITEM_RE.match(raw) is not None
+    ):
         return _ComposeResult(original, confirmed_new_item=original_item)
 
     cleaned = _strip_polite_prefix(raw)
@@ -1059,7 +1205,7 @@ def _handle_item_clarification_answer(
 
     candidate = _clean_item_answer(cleaned, allow_numbers=False)
     if candidate is None:
-        if not is_truncated:
+        if not is_truncated and stock_query_item is None:
             exact_with_num = _clean_item_answer(cleaned, allow_numbers=True)
             if (
                 exact_with_num is not None
@@ -1070,6 +1216,10 @@ def _handle_item_clarification_answer(
         return None
 
     rewritten = _replace_item_in_text(original, original_item, candidate)
-    if not is_truncated and canonical_item_key(candidate) == canonical_item_key(original_item):
+    if (
+        stock_query_item is None
+        and not is_truncated
+        and canonical_item_key(candidate) == canonical_item_key(original_item)
+    ):
         return _ComposeResult(rewritten, confirmed_new_item=candidate)
     return _ComposeResult(rewritten)

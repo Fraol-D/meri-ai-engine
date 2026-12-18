@@ -17,17 +17,28 @@ _CURRENCY = {
     "etb": "ETB",
     "ethiopian birr": "ETB",
     "ብር": "ETB",
+    "$": "USD",
+    "us$": "USD",
     "usd": "USD",
     "dollar": "USD",
     "dollars": "USD",
     "us dollar": "USD",
     "us dollars": "USD",
+    "ዶላር": "USD",
+    "€": "EUR",
     "eur": "EUR",
     "euro": "EUR",
     "euros": "EUR",
+    "ዩሮ": "EUR",
+    "£": "GBP",
     "gbp": "GBP",
     "pound": "GBP",
     "pounds": "GBP",
+    "ፓውንድ": "GBP",
+    "kes": "KES",
+    "kenyan shilling": "KES",
+    "kenyan shillings": "KES",
+    "ksh": "KES",
 }
 
 _MONTHS = {
@@ -124,11 +135,14 @@ def normalize_currency(surface: str | None) -> str | None:
 
 
 def currency_display(surface: str, code: str) -> str:
-    if code == "ETB" and surface.lower() != "etb":
-        return re.sub(r"\s+", " ", surface).strip().lower()
-    if len(surface) == 3 and surface.isalpha() and surface.isascii():
-        return surface.upper()
-    return surface
+    cleaned = re.sub(r"\s+", " ", surface).strip()
+    if cleaned in {"$", "€", "£"} or cleaned.lower() == "us$":
+        return code
+    if code == "ETB" and cleaned.lower() != "etb":
+        return cleaned.lower()
+    if len(cleaned) == 3 and cleaned.isalpha() and cleaned.isascii():
+        return cleaned.upper()
+    return cleaned
 
 
 def _addis_timezone() -> tzinfo:
@@ -184,6 +198,23 @@ def apply_discount(
     if isinstance(exponent, int) and exponent < -2:
         net = net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return net
+
+
+def convert_foreign_amount(foreign_amount: Decimal, rate: Decimal) -> Decimal:
+    """Convert a foreign currency amount to ETB using Decimal ROUND_HALF_UP to 2 dp."""
+    if not foreign_amount.is_finite() or not rate.is_finite():
+        raise ArithmeticSafetyError("amount and exchange rate must be finite")
+    if foreign_amount <= 0 or rate <= 0:
+        raise ArithmeticSafetyError("amount and exchange rate must be positive")
+    if foreign_amount > MAX_AMOUNT or rate > MAX_AMOUNT:
+        raise ArithmeticSafetyError("value is too large")
+    try:
+        converted = (foreign_amount * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ArithmeticSafetyError("currency conversion failed") from exc
+    if not converted.is_finite() or converted <= 0 or converted > MAX_AMOUNT:
+        raise ArithmeticSafetyError("converted amount is not usable")
+    return converted
 
 
 def multiply_unit_price(quantity: Decimal, unit_price: Decimal) -> Decimal:

@@ -367,19 +367,280 @@ def _significant_tokens(value: str) -> list[str]:
     return significant or tokens
 
 
+_COMMON_DISTINCT_WORDS: frozenset[str] = frozenset(
+    {
+        # Apparel & pluralia-tantum retail nouns
+        "shirt",
+        "shirts",
+        "short",
+        "shorts",
+        "skirt",
+        "skirts",
+        "shoe",
+        "shoes",
+        "sock",
+        "socks",
+        "hat",
+        "hats",
+        "cat",
+        "cats",
+        "cap",
+        "caps",
+        "cup",
+        "cups",
+        "coat",
+        "coats",
+        "boat",
+        "boats",
+        "boot",
+        "boots",
+        "book",
+        "books",
+        "bag",
+        "bags",
+        "tag",
+        "tags",
+        "pan",
+        "pans",
+        "pen",
+        "pens",
+        "pin",
+        "pins",
+        "pencil",
+        "pencils",
+        "soap",
+        "soup",
+        "rice",
+        "ice",
+        "mice",
+        "milk",
+        "silk",
+        "salt",
+        "malt",
+        "tea",
+        "pea",
+        "peas",
+        "oil",
+        "soil",
+        "jean",
+        "jeans",
+        "bean",
+        "beans",
+        "pant",
+        "pants",
+        "part",
+        "parts",
+        "belt",
+        "belts",
+        "bolt",
+        "bolts",
+        "scarf",
+        "scarves",
+        "glove",
+        "gloves",
+        "dress",
+        "dresses",
+        "jacket",
+        "jackets",
+        "sweater",
+        "sweaters",
+        "hoodie",
+        "hoodies",
+        "sandal",
+        "sandals",
+        "slipper",
+        "slippers",
+        "trouser",
+        "trousers",
+        "watch",
+        "watches",
+        "glass",
+        "glasses",
+        "grass",
+        "plate",
+        "plates",
+        "bowl",
+        "bowls",
+        "knife",
+        "knives",
+        "spoon",
+        "spoons",
+        "fork",
+        "forks",
+        "coffee",
+        "sugar",
+        "flour",
+        "bread",
+        "water",
+        "juice",
+        "soda",
+        "beer",
+        "wine",
+        "butter",
+        "cheese",
+        "egg",
+        "eggs",
+        "meat",
+        "fish",
+        "chicken",
+        "honey",
+        "jam",
+        "cake",
+        "cookie",
+        "cookies",
+        "candy",
+        "candies",
+        "notebook",
+        "notebooks",
+        "paper",
+        "eraser",
+        "ruler",
+        "tape",
+        "glue",
+        "nail",
+        "nails",
+        "screw",
+        "screws",
+        "wire",
+        "cable",
+        "charger",
+        "phone",
+        "battery",
+        "bulb",
+        "lamp",
+        "lock",
+        "locks",
+        "key",
+        "keys",
+        "towel",
+        "towels",
+        "sheet",
+        "sheets",
+        "pillow",
+        "blanket",
+        "chair",
+        "table",
+        "brush",
+        "comb",
+        "mirror",
+        "candle",
+        "candles",
+        "match",
+        "matches",
+        "lighter",
+        "umbrella",
+        "umbrellas",
+        "wallet",
+        "wallets",
+        "purse",
+        "backpack",
+        "scissors",
+        "sneakers",
+        "leggings",
+        "tights",
+        "boxers",
+        "briefs",
+        "pajamas",
+        "pyjamas",
+        "clothes",
+        # Common color / size / attribute modifiers
+        "red",
+        "blue",
+        "green",
+        "black",
+        "white",
+        "yellow",
+        "brown",
+        "gray",
+        "grey",
+        "pink",
+        "purple",
+        "orange",
+        "gold",
+        "silver",
+        "beige",
+        "navy",
+        "small",
+        "medium",
+        "large",
+        "big",
+        "long",
+        "new",
+        "old",
+        "hot",
+        "cold",
+        "dark",
+        "light",
+        "plain",
+        "striped",
+    }
+)
+
+
+def _collapse_alnum(value: str) -> str:
+    return re.sub(r"[^a-z0-9\u1200-\u137f]+", "", value.lower())
+
+
+def _is_distinct_known_word_pair(a: str, b: str) -> bool:
+    a_low = a.lower()
+    b_low = b.lower()
+    a_sing = _singular_word(a_low)
+    b_sing = _singular_word(b_low)
+    if a_low == b_low or a_sing == b_sing:
+        return False
+    a_known = a_low in _COMMON_DISTINCT_WORDS or a_sing in _COMMON_DISTINCT_WORDS
+    b_known = b_low in _COMMON_DISTINCT_WORDS or b_sing in _COMMON_DISTINCT_WORDS
+    return a_known and b_known
+
+
 def _close_edit_distance(a: str, b: str) -> int | None:
     if not a or not b:
+        return None
+    if _is_distinct_known_word_pair(a, b):
         return None
     min_len = min(len(a), len(b))
     max_len = max(len(a), len(b))
     if min_len < 3:
         return None
     dist = damerau_levenshtein(a, b)
+    if dist == 0:
+        return 0
+    if len(a) == len(b) == 3 and sorted(a) != sorted(b):
+        return None
+    if len(a) == len(b) == 4 and a[0] != b[0] and sorted(a) != sorted(b):
+        return None
     if max_len <= 4:
         return dist if dist <= 1 else None
     if dist <= 2 and dist / max_len <= 0.4:
+        if dist == 2 and max_len == 5:
+            if (
+                a[0] != b[0]
+                and sorted(a) != sorted(b)
+                and SequenceMatcher(None, a, b).ratio() < 0.6
+            ):
+                return None
         return dist
     return None
+
+
+def _token_typo_distance(a: str, b: str) -> int | None:
+    a_low = a.lower()
+    b_low = b.lower()
+    a_sing = _singular_word(a_low)
+    b_sing = _singular_word(b_low)
+    if a_low == b_low or a_sing == b_sing:
+        return 0
+    if _is_distinct_known_word_pair(a_low, b_low):
+        return None
+    dists = [
+        d
+        for d in (
+            _close_edit_distance(a_low, b_low),
+            _close_edit_distance(a_sing, b_sing),
+        )
+        if d is not None
+    ]
+    return min(dists) if dists else None
 
 
 def find_exact_item_match(item: str, candidates: Iterable[str]) -> str | None:
@@ -521,6 +782,128 @@ def resolve_amharic_item_alias(item: str, candidates: Iterable[str]) -> str | No
     return None
 
 
+def _score_close_candidates(
+    item: str,
+    candidates: Iterable[str],
+) -> list[tuple[int, bool, float, int, str]]:
+    """Score existing candidates against an unknown item.
+
+    Returns tuples of ``(tier, is_strong_typo, -ratio, index, candidate)``:
+    - tier 0 (strong): edit distance <= 1 (full word, collapsed hyphenated, or
+      all-token-aligned multi-word typo with total distance <= 1), or safe prefix.
+    - tier 1 (strong): edit distance == 2 (full word or all-token-aligned multi-word).
+    - tier 2 (partial): single-word item matching one token of a multi-word candidate.
+    """
+    item_raw = re.sub(r"\s+", " ", item).strip().lower()
+    item_key = canonical_item_key(item)
+    if not item_raw or not item_key:
+        return []
+    item_tokens = _significant_tokens(item_raw)
+    item_flat = _collapse_alnum(item_raw)
+    item_flat_sing = _singular_word(item_flat)
+    scored: list[tuple[int, bool, float, int, str]] = []
+
+    for index, candidate in enumerate(candidates):
+        cand_raw = re.sub(r"\s+", " ", candidate).strip().lower()
+        cand_key = canonical_item_key(candidate)
+        if not cand_raw or not cand_key or cand_key == item_key:
+            continue
+        cand_tokens = _significant_tokens(cand_raw)
+        cand_flat = _collapse_alnum(cand_raw)
+        cand_flat_sing = _singular_word(cand_flat)
+
+        tier: int | None = None
+        is_strong_typo = False
+
+        if len(item_tokens) == 1 and len(cand_tokens) == 1:
+            if _is_distinct_known_word_pair(item_tokens[0], cand_tokens[0]):
+                continue
+            dist = _token_typo_distance(item_tokens[0], cand_tokens[0])
+            if dist is not None:
+                tier = 0 if dist <= 1 else 1
+                is_strong_typo = True
+            else:
+                prefix_full = max(
+                    shared_prefix_len(item_raw, cand_raw),
+                    shared_prefix_len(item_key, cand_key),
+                )
+                exact_prefix = prefix_full >= 3 and (
+                    cand_raw.startswith(item_raw)
+                    or item_raw.startswith(cand_raw)
+                    or cand_key.startswith(item_key)
+                    or item_key.startswith(cand_key)
+                )
+                if exact_prefix:
+                    tier = 0
+                    is_strong_typo = True
+        elif len(item_tokens) >= 2 and len(cand_tokens) >= 2:
+            if len(item_tokens) == len(cand_tokens):
+                pair_dists = [
+                    _token_typo_distance(it, ct)
+                    for it, ct in zip(item_tokens, cand_tokens, strict=True)
+                ]
+                if all(d is not None for d in pair_dists):
+                    total_dist = sum(d for d in pair_dists if d is not None)
+                    tier = 0 if total_dist <= 1 else 1
+                    is_strong_typo = True
+            if tier is None and ("-" in cand_raw or "-" in item_raw):
+                flat_dist = _token_typo_distance(item_flat, cand_flat)
+                if flat_dist is not None and flat_dist <= 1:
+                    tier = 0
+                    is_strong_typo = True
+        elif len(item_tokens) == 1 and len(cand_tokens) >= 2:
+            # Check collapsed hyphenated/compound match first (e.g. "tshrit" -> "t-shirt").
+            flat_dist: int | None = None
+            if "-" in cand_raw or len(item_flat) >= 5:
+                flat_dist = _token_typo_distance(item_flat, cand_flat)
+            if flat_dist is not None and flat_dist <= 1:
+                tier = 0
+                is_strong_typo = True
+            else:
+                token = item_tokens[0]
+                token_sing = _singular_word(token)
+                exact_overlap = any(
+                    token == ct or token_sing == _singular_word(ct)
+                    for ct in cand_tokens
+                    if len(ct) >= 2
+                )
+                typo_overlap = any(
+                    (
+                        len(ct) >= 4
+                        and not _is_distinct_known_word_pair(token, ct)
+                        and (d := _token_typo_distance(token, ct)) is not None
+                        and d <= 1
+                    )
+                    for ct in cand_tokens
+                )
+                if exact_overlap or typo_overlap:
+                    tier = 2
+                    is_strong_typo = False
+        elif len(item_tokens) >= 2 and len(cand_tokens) == 1:
+            if (
+                item_flat == cand_flat
+                or item_flat_sing == cand_flat_sing
+                or (
+                    len(cand_flat) >= 5
+                    and (d := _token_typo_distance(item_flat, cand_flat)) is not None
+                    and d <= 1
+                )
+            ):
+                tier = 0
+                is_strong_typo = True
+
+        if tier is None:
+            continue
+        ratio = max(
+            SequenceMatcher(None, item_key, cand_key).ratio(),
+            SequenceMatcher(None, item_flat_sing, cand_flat_sing).ratio(),
+        )
+        scored.append((tier, is_strong_typo, -ratio, index, candidate))
+
+    scored.sort(key=lambda entry: (entry[0], entry[2], entry[3]))
+    return scored
+
+
 def find_close_item_matches(
     item: str,
     candidates: Iterable[str],
@@ -528,83 +911,43 @@ def find_close_item_matches(
     max_matches: int = MAX_CLOSE_ITEM_MATCHES,
 ) -> list[str]:
     """Return up to ``max_matches`` close existing candidates for an unknown item."""
-    item_raw = re.sub(r"\s+", " ", item).strip().lower()
-    item_key = canonical_item_key(item)
-    if not item_raw or not item_key:
+    scored = _score_close_candidates(item, candidates)
+    strong = [entry for entry in scored if entry[1]]
+    pool = strong if strong else scored
+    return [entry[4] for entry in pool[:max_matches]]
+
+
+def find_strong_typo_matches(
+    item: str,
+    candidates: Iterable[str],
+    *,
+    max_matches: int = MAX_CLOSE_ITEM_MATCHES,
+) -> list[str]:
+    """Return strong full-item typo matches (excludes secondary partial overlaps)."""
+    scored = [entry for entry in _score_close_candidates(item, candidates) if entry[1]]
+    return [entry[4] for entry in scored[:max_matches]]
+
+
+def find_stock_query_typo_matches(
+    item: str,
+    candidates: Iterable[str],
+    *,
+    max_matches: int = MAX_CLOSE_ITEM_MATCHES,
+) -> list[str]:
+    """Return best-tier close typo matches for a stock query.
+
+    When strong full-item matches exist (tier 0 or 1), only the best strong tier
+    is returned so an unambiguous full-word typo (e.g. ``shirst`` -> ``shirts``)
+    beats secondary multi-word overlaps (``blue shirts``). When only tier-2
+    partial matches exist (e.g. ``shrt`` with ``blue shirts`` and ``red shirts``),
+    all tied matches are returned so the user can disambiguate.
+    """
+    scored = _score_close_candidates(item, candidates)
+    if not scored:
         return []
-    item_tokens = _significant_tokens(item_raw)
-    item_token_forms = {
-        form
-        for token in item_tokens
-        if len(token) >= 2
-        for form in (token, _singular_word(token))
-    }
-    scored: list[tuple[tuple[int, float, int], str]] = []
-    for index, candidate in enumerate(candidates):
-        cand_raw = re.sub(r"\s+", " ", candidate).strip().lower()
-        cand_key = canonical_item_key(candidate)
-        if not cand_raw or not cand_key or cand_key == item_key:
-            continue
-        cand_tokens = _significant_tokens(cand_raw)
-        cand_token_forms = {
-            form
-            for token in cand_tokens
-            if len(token) >= 2
-            for form in (token, _singular_word(token))
-        }
-
-        dists = [
-            d
-            for d in (
-                _close_edit_distance(item_raw, cand_raw),
-                _close_edit_distance(item_key, cand_key),
-            )
-            if d is not None
-        ]
-        full_dist = min(dists) if dists else None
-
-        prefix_full = max(
-            shared_prefix_len(item_raw, cand_raw),
-            shared_prefix_len(item_key, cand_key),
-        )
-        exact_prefix = prefix_full >= 3 and (
-            cand_raw.startswith(item_raw)
-            or item_raw.startswith(cand_raw)
-            or cand_key.startswith(item_key)
-            or item_key.startswith(cand_key)
-        )
-        has_token_overlap = bool(item_token_forms & cand_token_forms)
-        token_prefix = any(
-            shared_prefix_len(it, ct) >= 3
-            for it in item_tokens
-            if len(it) >= 3
-            for ct in cand_tokens
-            if len(ct) >= 3
-        )
-        single_token_edit = len(item_tokens) == 1 and any(
-            (
-                _close_edit_distance(item_tokens[0], ct) == 1
-                or _close_edit_distance(_singular_word(item_tokens[0]), _singular_word(ct)) == 1
-            )
-            for ct in cand_tokens
-            if len(ct) >= 4
-        )
-
-        tier: int | None = None
-        if full_dist == 1 or exact_prefix:
-            tier = 0
-        elif full_dist == 2 or (has_token_overlap and prefix_full >= 3):
-            tier = 1
-        elif prefix_full >= 3 or has_token_overlap or token_prefix or single_token_edit:
-            tier = 2
-
-        if tier is None:
-            continue
-        ratio = SequenceMatcher(None, item_key, cand_key).ratio()
-        scored.append(((tier, -ratio, index), candidate))
-
-    scored.sort(key=lambda entry: entry[0])
-    return [candidate for _rank, candidate in scored[:max_matches]]
+    best_tier = scored[0][0]
+    best = [entry for entry in scored if entry[0] == best_tier]
+    return [entry[4] for entry in best[:max_matches]]
 
 
 def _candidate_text_score(

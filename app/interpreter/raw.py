@@ -39,6 +39,7 @@ class LLMRaw(BaseModel):
     paid_amount: int | float | None = None
     amount_scope: AmountScope | None = None
     currency: str | None = None
+    exchange_rate: int | float | None = None
     customer: str | None = None
     unit: str | None = None
     supplier: str | None = None
@@ -75,7 +76,14 @@ class LLMRaw(BaseModel):
             return stripped or None
         return value
 
-    @field_validator("quantity", "amount", "unit_price", "paid_amount", mode="before")
+    @field_validator(
+        "quantity",
+        "amount",
+        "unit_price",
+        "paid_amount",
+        "exchange_rate",
+        mode="before",
+    )
     @classmethod
     def reject_non_finite(cls, value: object) -> object:
         if value is None or (isinstance(value, str) and not value.strip()):
@@ -105,7 +113,7 @@ class LLMRaw(BaseModel):
             raise ValueError("quantity exceeds allowed limit")
         return value
 
-    @field_validator("amount", "unit_price", "paid_amount", mode="after")
+    @field_validator("amount", "unit_price", "paid_amount", "exchange_rate", mode="after")
     @classmethod
     def check_amount_bounds(cls, value: int | float | None) -> int | float | None:
         if value is None:
@@ -133,6 +141,13 @@ class Draft:
     is_credit: bool = False
     amount_scope: str | None = None
     currency: str | None = None
+    original_amount: Decimal | None = None
+    original_currency: str | None = None
+    exchange_rate: Decimal | None = None
+    exchange_rate_invalid: bool = False
+    etb_equivalent: Decimal | None = None
+    etb_equivalent_is_unit: bool = False
+    fx_foreign_currency: str | None = None
     customer: str | None = None
     unit: str | None = None
     supplier: str | None = None
@@ -164,6 +179,7 @@ def draft_from_llm(raw: LLMRaw) -> Draft:
         paid_amount=_decimal(raw.paid_amount),
         amount_scope=raw.amount_scope,
         currency=raw.currency,
+        exchange_rate=_decimal(raw.exchange_rate),
         customer=raw.customer,
         unit=raw.unit,
         supplier=raw.supplier,

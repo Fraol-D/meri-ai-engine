@@ -55,12 +55,15 @@ from app.schemas.responses import (
 )
 
 _CUR = (
-    r"(?:\b(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)\b"
-    r"|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))"
+    r"(?:\b(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|"
+    r"pounds?|gbp|kenyan\s+shillings?|kes)\b"
+    r"|(?<![\u1200-\u137F])(?:ብር|ዶላር|ዩሮ|ፓውንድ)(?![\u1200-\u137F]))"
 )
 _UNIT_SCOPE = (
     r"(?:\b(?:each(?:\s+one)?|apiece|a\s+piece\b(?!\s+of\b)|unit\s+price|per\s+unit|"
-    r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)[A-Za-z]+)\b|"
+    r"per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b|"
+    r"dollar\b|dollars\b|usd\b|euro\b|euros\b|eur\b|pound\b|pounds\b|gbp\b|"
+    r"kes\b|shilling\b|shillings\b)[A-Za-z]+)\b|"
     r"(?<![\u1200-\u137F])(?:እያንዳንዱ|በአንዱ|ለአንዱ)(?![\u1200-\u137F]))"
 )
 _TOTAL_SCOPE = (

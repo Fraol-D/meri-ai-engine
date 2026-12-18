@@ -752,17 +752,32 @@ def test_price_correction_changes_etb_to_usd() -> None:
             "No, the price is 2000 USD each.",
         )
     )
-    assert payload == {
+    assert payload["type"] == "clarification"
+    assert payload["missing_fields"] == ["exchange_rate"]
+    assert "60000 USD" in payload["question"]
+
+    converted = _data(
+        _frontend_continuation(
+            "I sold 30 shoes for 3000 ETB each. No, the price is 2000 USD each.",
+            payload["question"],
+            ["exchange_rate"],
+            "120",
+        )
+    )
+    assert converted == {
         "type": "create_event",
         "event_type": "sale",
         "data": {
             "item": "shoes",
             "quantity": 30,
-            "amount": 60000,
-            "currency": "USD",
+            "amount": 7200000,
+            "currency": "ETB",
+            "original_amount": 60000,
+            "original_currency": "USD",
+            "exchange_rate": 120,
         },
     }
-    assert "unit_price" not in payload["data"]
+    assert "unit_price" not in converted["data"]
 
 
 def test_price_correction_changes_usd_to_etb() -> None:
@@ -819,35 +834,37 @@ def test_total_correction_replaces_the_amount_and_currency() -> None:
             "No, the total is 5000 USD.",
         )
     )
-    assert payload == {
+    assert payload["type"] == "clarification"
+    assert payload["missing_fields"] == ["exchange_rate"]
+    assert "5000 USD" in payload["question"]
+
+    converted = _data(
+        _frontend_continuation(
+            "I sold 30 shoes for 3000 ETB each. No, the total is 5000 USD.",
+            payload["question"],
+            ["exchange_rate"],
+            "120",
+        )
+    )
+    assert converted == {
         "type": "create_event",
         "event_type": "sale",
         "data": {
             "item": "shoes",
             "quantity": 30,
-            "amount": 5000,
-            "currency": "USD",
+            "amount": 600000,
+            "currency": "ETB",
+            "original_amount": 5000,
+            "original_currency": "USD",
+            "exchange_rate": 120,
         },
     }
-    assert "unit_price" not in payload["data"]
+    assert "unit_price" not in converted["data"]
 
 
 def test_correction_cues_inside_one_sentence() -> None:
     """A comma or semicolon can introduce a correction without a new sentence."""
-    cases = [
-        (
-            "I sold 30 shoes for 3000 ETB each, no, I sold 20 for 2000 USD each.",
-            {
-                "type": "create_event",
-                "event_type": "sale",
-                "data": {
-                    "item": "shoes",
-                    "quantity": 20,
-                    "amount": 40000,
-                    "currency": "USD",
-                },
-            },
-        ),
+    event_cases = [
         (
             "I sold 30 shoes for 3000 ETB each; actually, the quantity is 20.",
             {
@@ -858,19 +875,6 @@ def test_correction_cues_inside_one_sentence() -> None:
                     "quantity": 20,
                     "amount": 60000,
                     "currency": "ETB",
-                },
-            },
-        ),
-        (
-            "I sold 30 shoes for 3000 ETB each. No, the total is 5000 USD.",
-            {
-                "type": "create_event",
-                "event_type": "sale",
-                "data": {
-                    "item": "shoes",
-                    "quantity": 30,
-                    "amount": 5000,
-                    "currency": "USD",
                 },
             },
         ),
@@ -887,8 +891,24 @@ def test_correction_cues_inside_one_sentence() -> None:
                 },
             },
         ),
+        (
+            "I sold 30 shoes for 3000 ETB each, no, I sold 20 for 2000 USD each at 120 ETB/USD.",
+            {
+                "type": "create_event",
+                "event_type": "sale",
+                "data": {
+                    "item": "shoes",
+                    "quantity": 20,
+                    "amount": 4800000,
+                    "currency": "ETB",
+                    "original_amount": 40000,
+                    "original_currency": "USD",
+                    "exchange_rate": 120,
+                },
+            },
+        ),
     ]
-    for text, expected in cases:
+    for text, expected in event_cases:
         posted = _posted(text)
         assert posted == expected
         assert "unit_price" not in posted["data"]
@@ -899,6 +919,24 @@ def test_correction_cues_inside_one_sentence() -> None:
             text,
         )
         assert _posted(wrapped) == expected
+
+    # Without an exchange rate, USD corrections still resolve quantity/total and ask for rate.
+    fx_cases = [
+        ("I sold 30 shoes for 3000 ETB each, no, I sold 20 for 2000 USD each.", "40000 USD"),
+        ("I sold 30 shoes for 3000 ETB each. No, the total is 5000 USD.", "5000 USD"),
+    ]
+    for text, expected_usd in fx_cases:
+        posted = _posted(text)
+        assert posted["type"] == "clarification"
+        assert posted["missing_fields"] == ["exchange_rate"]
+        assert expected_usd in posted["question"]
+        wrapped = _frontend_continuation(
+            "I sold five hats for 10 ETB each.",
+            "How much was the sale?",
+            ["amount"],
+            text,
+        )
+        assert _posted(wrapped) == posted
 
 
 def test_rejection_in_a_later_sentence_stays_a_clarification() -> None:

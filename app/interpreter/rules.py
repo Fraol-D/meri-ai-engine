@@ -105,8 +105,21 @@ _REPAYMENT_RE = re.compile(
     rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_REPAYMENT_VERBS})(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
+_PREFIX_CUR_SYM = r"(?:\bUS\$|[$€£])"
+_ETB_CUR_EXPR = (
+    r"(?:\b(?:ethiopian\s+birr|birr|etb|br)\b|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))"
+)
+_FOREIGN_CUR_WORD_EXPR = (
+    r"(?:\b(?:us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp|"
+    r"kenyan\s+shillings?|kes)\b"
+    r"|(?<![\u1200-\u137F])(?:ዶላር|ዩሮ|ፓውንድ)(?![\u1200-\u137F]))"
+)
+_FOREIGN_CUR_ANY_EXPR = rf"(?:{_PREFIX_CUR_SYM}|{_FOREIGN_CUR_WORD_EXPR})"
+_FOREIGN_CUR_DETECT_RE = re.compile(_FOREIGN_CUR_ANY_EXPR, re.IGNORECASE)
+
 _DEBT_SETTLE_PAYMENT_RE = re.compile(
-    rf"\bpaid\s+{NUMBER_EXPR}(?:\s+(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))?"
+    rf"\bpaid\s+(?:{_PREFIX_CUR_SYM}\s*)?{NUMBER_EXPR}"
+    rf"(?:\s*(?:[$€£]|{_ETB_CUR_EXPR}|{_FOREIGN_CUR_WORD_EXPR}))?"
     r"\s+(?:of|towards?|for|on)\s+(?:(?:his|her|their|the)\s+)?(?:debt|credit|tab|balance)\b",
     re.IGNORECASE,
 )
@@ -121,15 +134,17 @@ _SUPPLIER_CREDIT_START_RE = re.compile(
 )
 
 CURRENCY_RE = re.compile(
-    r"(\b(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)\b"
-    r"|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))",
+    rf"({_PREFIX_CUR_SYM}|{_ETB_CUR_EXPR}|{_FOREIGN_CUR_WORD_EXPR})",
     re.IGNORECASE,
 )
-# "per" is a unit price only in "<price> per <item>". "as per the receipt" is not.
+# "per" is a unit price only in "<price> per <item>". "as per the receipt"
+# and FX rates ("120 per dollar") are not unit prices.
 UNIT_CUE_RE = re.compile(
     r"\b(?:each(?:\s+one)?|apiece|a\s+piece\b(?!\s+of\b)|"
     r"unit\s+price|per\s+unit|"
-    r"(?<!as\s)per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b)\w+)\b"
+    r"(?<!as\s)per\s+(?!the\b|our\b|a\b|an\b|this\b|that\b|my\b|your\b|"
+    r"dollar\b|dollars\b|usd\b|euro\b|euros\b|eur\b|pound\b|pounds\b|gbp\b|"
+    r"kes\b|shilling\b|shillings\b|kenyan\b)\w+)\b"
     r"|(?<![\u1200-\u137F])(?:እያንዳንዱ|በአንዱ|ለአንዱ)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
@@ -180,9 +195,51 @@ _SURFACE_DATE_RE = re.compile(
     rf"(?:{_OMITTED_DATE_RE.pattern})|(?:{_YESTERDAY_DATE_RE.pattern})|(?:{RELATIVE_DATE_RE.pattern})",
     re.IGNORECASE,
 )
-_DISC_CUR = (
-    r"(?:\b(?:ethiopian\s+birr|birr|etb|br|us\s+dollars?|dollars?|usd|euros?|eur|pounds?|gbp)\b"
-    r"|(?<![\u1200-\u137F])ብር(?![\u1200-\u137F]))"
+_DISC_CUR = rf"(?:{_ETB_CUR_EXPR}|{_FOREIGN_CUR_WORD_EXPR})"
+_FX_EQUATION_RE = re.compile(
+    r"(?:,\s*)?(?:\(\s*)?(?:(?:at|with|where)\s+)?"
+    r"(?:"
+    rf"(?:(?<![\dA-Za-z\u1200-\u137F])(?:1|one|አንድ)\s*(?P<fcur1>{_FOREIGN_CUR_ANY_EXPR})|"
+    rf"(?P<fcur2>{_PREFIX_CUR_SYM})\s*1\b)"
+    rf"\s*(?:=|equals?\b|is\b)\s*(?P<rate1>{NUMBER_EXPR})(?:\s*{_ETB_CUR_EXPR})?"
+    rf"|(?P<rate2>{NUMBER_EXPR})\s*{_ETB_CUR_EXPR}\s*(?:=|equals?\b)\s*"
+    rf"(?:(?<![\dA-Za-z\u1200-\u137F])(?:1|one|አንድ)\s*(?P<fcur3>{_FOREIGN_CUR_ANY_EXPR})|"
+    rf"(?P<fcur4>{_PREFIX_CUR_SYM})\s*1\b)"
+    r")"
+    r"(?:\s*\))?",
+    re.IGNORECASE,
+)
+_FX_PER_RE = re.compile(
+    r"(?:,\s*)?(?:\(\s*)?(?:(?:at|with|@)\s+|(?<![\u1200-\u137F])በ\s+)?"
+    r"(?:(?:a|an|the)\s+)?(?:(?:exchange|fx)\s+rate\s+(?:of\s+)?)?"
+    rf"(?P<rate>{NUMBER_EXPR})\s*(?:{_ETB_CUR_EXPR}\s*)?"
+    rf"(?:/|\bper\s+(?:1\s+)?|(?<![\u1200-\u137F])በ\s*(?:(?:1|አንድ)\s*)?)"
+    rf"\s*(?:1\s*)?(?P<fcur>{_FOREIGN_CUR_ANY_EXPR}|(?<=በ)(?:ዶላር|ዩሮ|ፓውንድ)(?![\u1200-\u137F]))"
+    r"(?:\s*\))?",
+    re.IGNORECASE,
+)
+_FX_RATE_KEYWORD_RE = re.compile(
+    r"(?:,\s*)?(?:\(\s*)?(?:(?:at|with|@)\s+|(?<![\u1200-\u137F])በ\s+)?"
+    r"(?:(?:a|an|the)\s+)?"
+    r"(?P<kw>(?:exchange|fx)\s+rate|rate|(?<![\u1200-\u137F])ምንዛሬ(?![\u1200-\u137F]))"
+    r"(?:\s+(?:of|is|was)|(?:\s*[:=]))?\s+"
+    rf"(?P<rate>{NUMBER_EXPR})(?:\s*{_ETB_CUR_EXPR})?"
+    rf"(?:\s*(?:/|\bper\s+)\s*(?:1\s*)?(?P<fcur>{_FOREIGN_CUR_ANY_EXPR}))?"
+    r"(?:\s*\))?",
+    re.IGNORECASE,
+)
+_FX_PAREN_ETB_RE = re.compile(
+    r"\(\s*(?:(?:about|around|approx\.?|approximately|=)\s*)?"
+    rf"(?P<etb>{NUMBER_EXPR})\s*{_ETB_CUR_EXPR}"
+    r"(?:\s+(?:total|in\s+total|ጠቅላላ|በጠቅላላ))?\s*\)",
+    re.IGNORECASE,
+)
+_FX_INLINE_ETB_RE = re.compile(
+    rf"(?:{_PREFIX_CUR_SYM}\s*{NUMBER_EXPR}|{NUMBER_EXPR}\s*(?:[$€£]|{_FOREIGN_CUR_WORD_EXPR}))"
+    r"(?:\s+(?:total|in\s+total|each(?:\s+one)?|apiece))?"
+    r"\s*(?P<equiv>(?:\bor\b|=|which\s+is|that(?:'s|\s+is))\s*"
+    rf"(?P<etb>{NUMBER_EXPR})\s*{_ETB_CUR_EXPR})",
+    re.IGNORECASE,
 )
 _PERCENT_DISCOUNT_RE = re.compile(
     rf"(?:(?:\b(?:with|at|after)\s+)?(?:\ba\s+)?)?"
@@ -195,9 +252,9 @@ _PERCENT_DISCOUNT_RE = re.compile(
 _FIXED_DISCOUNT_RE = re.compile(
     rf"(?:(?:\b(?:with|after)\s+)?(?:\ba\s+)?)?"
     rf"(?:"
-    rf"\bdiscount\s+of\s+(?P<amt1>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
-    rf"|(?P<amt2>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s+(?:\b(?:discount|off)\b|(?<![\u1200-\u137F])ቅናሽ(?![\u1200-\u137F]))"
-    rf"|\b(?:less|minus)\s+(?P<amt3>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    rf"\bdiscount\s+of\s+(?:{_PREFIX_CUR_SYM}\s*)?(?P<amt1>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?"
+    rf"|(?:{_PREFIX_CUR_SYM}\s*)?(?P<amt2>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?\s+(?:\b(?:discount|off)\b|(?<![\u1200-\u137F])ቅናሽ(?![\u1200-\u137F]))"
+    rf"|\b(?:less|minus)\s+(?:{_PREFIX_CUR_SYM}\s*)?(?P<amt3>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?"
     rf")",
     re.IGNORECASE,
 )
@@ -309,18 +366,18 @@ _PAID_AND_OWED_CLAUSE_RE = re.compile(
     r"(?:[,;.]\s*|\s+(?:and|but)\s+|\s+)"
     rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
     r"paid(?:\s+(?:me|us))?\s+"
-    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<paid>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?"
     r"(?:\s*(?:,|and|but)\s*|\s+)"
     r"(?:(?:he|she|they|customer|client|buyer)\s+)?(?:still\s+)?"
     r"(?:owes?|owed)(?:\s+(?:me|us))?\s+"
-    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?",
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<owed>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?",
     re.IGNORECASE,
 )
 _PAID_AND_REST_CLAUSE_RE = re.compile(
     r"(?:[,;.]\s*|\s+(?:and|but)\s+|\s+)"
     rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
     r"paid(?:\s+(?:me|us))?\s+"
-    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<paid>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?"
     r"(?:\s*(?:,|and|but)\s*|\s+)"
     r"(?:(?:he|she|they|customer|client|buyer)\s+)?(?:still\s+)?"
     r"(?:(?:owes?|owed)(?:\s+(?:me|us))?\s+(?:the\s+)?(?:rest|remaining|balance)|"
@@ -329,9 +386,9 @@ _PAID_AND_REST_CLAUSE_RE = re.compile(
 )
 _NUM_PAID_NUM_OWED_RE = re.compile(
     r"(?:[,;.]\s*|\s+(?:and|but)\s+)"
-    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s+paid"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<paid>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?\s+paid"
     r"(?:\s*(?:,|and|but)\s*|\s+)"
-    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s+(?:owed|owes|remaining|left)\b",
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<owed>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?\s+(?:owed|owes|remaining|left)\b",
     re.IGNORECASE,
 )
 _WILL_PAY_LATER_CLAUSE_RE = re.compile(
@@ -344,7 +401,7 @@ _TRAILING_PAID_AFTER_PRICE_RE = re.compile(
     r"(?:[,;.]\s*)"
     rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
     r"paid(?:\s+(?:me|us))?\s+"
-    rf"(?P<paid>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<paid>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?"
     r"(?:\s+now|\s+upfront|\s+today)?\s*$",
     re.IGNORECASE,
 )
@@ -352,7 +409,7 @@ _TRAILING_OWED_AFTER_PRICE_RE = re.compile(
     r"(?:[,;.]\s*|\s+(?:and|but)\s+)"
     rf"(?:(?:the|a)\s+)?(?:(?P<subj>{_PARTY_TOKEN})\s+)?"
     r"(?:still\s+)?(?:owes?|owed)(?:\s+(?:me|us))?\s+"
-    rf"(?P<owed>{NUMBER_EXPR})(?:\s+{_DISC_CUR})?\s*$",
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?P<owed>{NUMBER_EXPR})(?:\s*[$€£]|\s+{_DISC_CUR})?\s*$",
     re.IGNORECASE,
 )
 _TRAILING_OWES_REST_RE = re.compile(
@@ -368,15 +425,15 @@ _CASH_TRANSFER_FOR_RE = re.compile(
     r"\b(?:(?:paid|gave)\s+(?:me|us)|"
     r"(?:customer|client|lady|man|woman|someone|somebody|buyer)\s+paid|"
     r"got|received)\s+"
-    rf"(?:{NUMBER_EXPR})"
-    rf"(?:\s+{_DISC_CUR})?"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?:{NUMBER_EXPR})"
+    rf"(?:\s*[$€£]|\s+{_DISC_CUR})?"
     r"\s+for\s+(?P<body>.+)$",
     re.IGNORECASE,
 )
 _REFUND_FOR_RE = re.compile(
     r"\b(?:refund(?:ed|ing|s)?|gave\s+back|give\s+back|returned|return(?:ing|s)?)\s+"
-    rf"(?:{NUMBER_EXPR})"
-    rf"(?:\s+{_DISC_CUR})?"
+    rf"(?:{_PREFIX_CUR_SYM}\s*)?(?:{NUMBER_EXPR})"
+    rf"(?:\s*[$€£]|\s+{_DISC_CUR})?"
     r"(?:\s+(?:in\s+total|all\s+together|altogether|total|each(?:\s+one)?|apiece))?"
     r"\s+for\s+(?P<body>.+)$",
     re.IGNORECASE,
@@ -402,8 +459,10 @@ _ITEM_SPLIT_RE = re.compile(
     r"the\s+other\s+day|"
     r"(?:that\s+)?(?:i|we)\s+(?:sold|bought|purchased|refunded|gave\s+back)"
     r")\b"
-    r"|\s+(?:በ(?:\s+|$)|ብር|እና|እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ|"
+    r"|\s+(?:በ(?:\s+|$)|ብር|ዶላር|ዩሮ|ፓውንድ|እና|እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ|"
     r"ዛሬ|ትናንትና|ትላንትና|ትናንት|ትላንት)"
+    rf"|\s+{_PREFIX_CUR_SYM}\s*{NUMBER_EXPR}"
+    rf"|\s+{NUMBER_EXPR}\s*[$€£]"
     rf"|\s+{NUMBER_EXPR}\s+(?:{_DISC_CUR}|each\b|apiece\b|a\s+piece\b|unit\s+price\b|per\b|"
     r"total\b|in\s+total\b|all\s+together\b|altogether\b|for\s+all\b|for\s+both\b|"
     r"እያንዳንዱ|በአንዱ|ለአንዱ|በጠቅላላ|ጠቅላላ|በአጠቃላይ|አጠቃላይ))",
@@ -421,12 +480,14 @@ _BUSINESS_TOPIC_RE = re.compile(
     r"\b(?:sold|sell|selling|sale|sales|bought|buy|buying|purchased|purchase|purchases|"
     r"spent|spend|spending|expense|expenses|paid|pay|repaid|repay|settled|settle|"
     r"returned|return|returning|refund|refunded|refunding|brought\s+back|gave\s+back|"
-    r"undo|adjust|cost|costs|price|birr|br|etb|usd|dollars?|"
+    r"undo|adjust|cost|costs|price|birr|br|etb|usd|dollars?|euros?|eur|pounds?|gbp|"
+    r"kes|kenyan\s+shillings?|"
     r"owe|owes|owed|debt|debts|credit|tab|inventory|stock|profit|profits|revenue|margin|"
     r"lost|damaged|stolen|stole|spoiled|spoil|spoilage|removed|remove|broke|broken|found)\b"
+    r"|[$€£]"
     rf"|(?<![\u1200-\u137F])(?:{_AMHARIC_SALE_VERBS}|{_AMHARIC_PURCHASE_VERBS}|"
     rf"{_AMHARIC_REPAYMENT_VERBS}|{_AMHARIC_EXPLICIT_RETURN_WORDS}|"
-    rf"{_AMHARIC_CREDIT_WORDS}|ብር)(?![\u1200-\u137F])",
+    rf"{_AMHARIC_CREDIT_WORDS}|ብር|ዶላር|ዩሮ|ፓውንድ)(?![\u1200-\u137F])",
     re.IGNORECASE,
 )
 _TRANSACTION_STATEMENT_RE = re.compile(
@@ -533,6 +594,11 @@ class Evidence:
     credit_payment_invalid: bool = False
     credit_customer: str | None = None
     note: str | None = None
+    exchange_rate: Decimal | None = None
+    exchange_rate_invalid: bool = False
+    etb_equivalent: Decimal | None = None
+    etb_equivalent_is_unit: bool = False
+    fx_foreign_currency: str | None = None
 
 
 def is_chitchat(text: str) -> bool:
@@ -639,12 +705,18 @@ def analyze(text: str) -> Evidence:
         working,
         spans + future_spans + unresolved_spans + yesterday_spans + omitted_spans,
     )
-    _extract_currency(date_masked, evidence)
-    discount_spans = _extract_discount(date_masked, evidence)
-    after_discount = mask_spans(date_masked, discount_spans)
+    fx_spans = _extract_exchange_rate(date_masked, evidence)
+    after_fx = mask_spans(date_masked, fx_spans)
+    _extract_currency(after_fx, evidence)
+    if evidence.currency is None and evidence.fx_foreign_currency is not None:
+        evidence.currency = evidence.fx_foreign_currency
+        evidence.currency_surface = evidence.fx_foreign_currency
+    discount_spans = _extract_discount(after_fx, evidence)
+    after_discount = mask_spans(after_fx, discount_spans)
     credit_spans = _extract_credit_payment(after_discount, evidence)
     masked = mask_spans(after_discount, credit_spans)
-    trade_text = mask_spans(working, discount_spans + credit_spans)
+    fx_masked_working = mask_spans(working, fx_spans)
+    trade_text = mask_spans(working, fx_spans + discount_spans + credit_spans)
 
     _extract_numbers(masked, evidence)
     _extract_vague(masked, evidence)
@@ -654,13 +726,13 @@ def analyze(text: str) -> Evidence:
     if evidence.speech == "sale_return":
         _extract_return(trade_text, evidence)
     elif evidence.speech == "debt_payment":
-        _extract_debt_payment(working, evidence)
+        _extract_debt_payment(fx_masked_working, evidence)
     elif evidence.speech == "customer_debt":
-        _extract_debt(working, evidence)
+        _extract_debt(fx_masked_working, evidence)
     elif evidence.speech == "inventory_adjustment":
         _extract_inventory(working, evidence)
     elif evidence.speech == "expense":
-        _extract_expense(working, evidence)
+        _extract_expense(fx_masked_working, evidence)
     elif evidence.speech in {"sale", "purchase"}:
         _extract_trade(trade_text, evidence)
     elif evidence.speech == "unknown":
@@ -700,6 +772,11 @@ def draft_from_evidence(evidence: Evidence) -> Draft:
         unit_price=unit_price,
         amount_scope=evidence.amount_scope,
         currency=evidence.currency if evidence.money is not None else None,
+        exchange_rate=evidence.exchange_rate,
+        exchange_rate_invalid=evidence.exchange_rate_invalid,
+        etb_equivalent=evidence.etb_equivalent,
+        etb_equivalent_is_unit=evidence.etb_equivalent_is_unit,
+        fx_foreign_currency=evidence.fx_foreign_currency,
         customer=evidence.customer,
         unit=evidence.unit,
         supplier=evidence.supplier,
@@ -905,6 +982,84 @@ def _extract_discount(text: str, evidence: Evidence) -> list[tuple[int, int]]:
     return spans
 
 
+def _extract_exchange_rate(text: str, evidence: Evidence) -> list[tuple[int, int]]:
+    """Extract inline user-supplied FX rates or ETB equivalents and return spans to mask."""
+    spans: list[tuple[int, int]] = []
+
+    def _record_rate(raw_rate: str, raw_fcur: str | None) -> None:
+        val = _parse_number(raw_rate)
+        if val is None or not val.is_finite() or val <= 0 or val > MAX_AMOUNT:
+            evidence.exchange_rate_invalid = True
+            evidence.exchange_rate = None
+        else:
+            evidence.exchange_rate = val
+        if raw_fcur:
+            fcode = normalize_currency(raw_fcur)
+            if fcode and fcode != "ETB":
+                evidence.fx_foreign_currency = fcode
+
+    eq_match = _FX_EQUATION_RE.search(text)
+    if eq_match is not None:
+        spans.append(eq_match.span())
+        raw_rate = eq_match.group("rate1") or eq_match.group("rate2") or ""
+        raw_fcur = (
+            eq_match.group("fcur1")
+            or eq_match.group("fcur2")
+            or eq_match.group("fcur3")
+            or eq_match.group("fcur4")
+        )
+        _record_rate(raw_rate, raw_fcur)
+        return spans
+
+    per_match = _FX_PER_RE.search(text)
+    if per_match is not None:
+        spans.append(per_match.span())
+        _record_rate(per_match.group("rate"), per_match.group("fcur"))
+        return spans
+
+    kw_match = _FX_RATE_KEYWORD_RE.search(text)
+    if kw_match is not None:
+        kw_lower = kw_match.group("kw").strip().lower()
+        rest_text = mask_spans(text, [kw_match.span()])
+        has_foreign = (
+            kw_match.group("fcur") is not None
+            or _FOREIGN_CUR_DETECT_RE.search(rest_text) is not None
+            or kw_lower != "rate"
+        )
+        if has_foreign:
+            spans.append(kw_match.span())
+            _record_rate(kw_match.group("rate"), kw_match.group("fcur"))
+            return spans
+
+    if _FOREIGN_CUR_DETECT_RE.search(text) is not None:
+        paren_match = _FX_PAREN_ETB_RE.search(text)
+        if paren_match is not None:
+            val = _parse_number(paren_match.group("etb"))
+            spans.append(paren_match.span())
+            if val is None or not val.is_finite() or val <= 0 or val > MAX_AMOUNT:
+                evidence.exchange_rate_invalid = True
+            else:
+                evidence.etb_equivalent = val
+                trailing = text[paren_match.end() :]
+                evidence.etb_equivalent_is_unit = UNIT_CUE_RE.search(trailing) is not None
+            return spans
+
+        inline_match = _FX_INLINE_ETB_RE.search(text)
+        if inline_match is not None:
+            val = _parse_number(inline_match.group("etb"))
+            equiv_span = inline_match.span("equiv")
+            spans.append(equiv_span)
+            if val is None or not val.is_finite() or val <= 0 or val > MAX_AMOUNT:
+                evidence.exchange_rate_invalid = True
+            else:
+                evidence.etb_equivalent = val
+                trailing = text[equiv_span[1] :]
+                evidence.etb_equivalent_is_unit = UNIT_CUE_RE.search(trailing) is not None
+            return spans
+
+    return spans
+
+
 def _extract_currency(text: str, evidence: Evidence) -> None:
     match = CURRENCY_RE.search(text)
     if match is None:
@@ -952,7 +1107,7 @@ def _extract_numbers(text: str, evidence: Evidence) -> None:
             gap = text[last_money_end : match.start()]
             chained_money = (
                 re.fullmatch(
-                    rf"\s*(?:{CURRENCY_RE.pattern}\s+)?(?:and|or)\s+",
+                    rf"\s*(?:{CURRENCY_RE.pattern}\s+)?(?:and|or)\s+(?:{_PREFIX_CUR_SYM}\s*)?",
                     gap,
                     re.IGNORECASE,
                 )
@@ -1012,6 +1167,10 @@ def _is_money(
     *,
     has_prior_money: bool = False,
 ) -> bool:
+    if re.search(rf"{_PREFIX_CUR_SYM}\s*$", before, re.IGNORECASE):
+        return True
+    if re.match(r"\s*[$€£]", after):
+        return True
     if re.match(rf"\s+{CURRENCY_RE.pattern}", after, re.IGNORECASE):
         return True
     if CURRENCY_RE.match(after.strip()):
@@ -1675,12 +1834,20 @@ def _extract_expense(text: str, evidence: Evidence) -> None:
         )
         if paid_match is not None:
             candidate = paid_match.group("body")
-            before_num = re.split(rf"\s+{NUMBER_EXPR}", candidate, maxsplit=1)[0]
-            if before_num and not re.match(rf"^{NUMBER_EXPR}", before_num.strip(), re.IGNORECASE):
+            before_num = re.split(
+                rf"\s+(?:{_PREFIX_CUR_SYM}\s*)?{NUMBER_EXPR}",
+                candidate,
+                maxsplit=1,
+            )[0]
+            if before_num and not re.match(
+                rf"^(?:{_PREFIX_CUR_SYM}\s*)?{NUMBER_EXPR}",
+                before_num.strip(),
+                re.IGNORECASE,
+            ):
                 raw = before_num
             else:
                 after_num = re.sub(
-                    rf"^\s*{NUMBER_RE.pattern}(?:\s+{CURRENCY_RE.pattern})?\s*",
+                    rf"^\s*(?:{_PREFIX_CUR_SYM}\s*)?{NUMBER_RE.pattern}(?:\s*{CURRENCY_RE.pattern})?\s*",
                     "",
                     candidate,
                     count=1,
@@ -1691,7 +1858,7 @@ def _extract_expense(text: str, evidence: Evidence) -> None:
         return
     # Strip trailing price attached via bare-number continuation (e.g. "rent for 70,000").
     raw = re.split(
-        rf"\s+\b(?:for|at)\s+{NUMBER_EXPR}",
+        rf"\s+\b(?:for|at)\s+(?:{_PREFIX_CUR_SYM}\s*)?{NUMBER_EXPR}",
         raw,
         maxsplit=1,
         flags=re.IGNORECASE,
